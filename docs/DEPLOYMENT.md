@@ -4,7 +4,7 @@ Everything runs from GitHub Actions when you push to the **`deploy`** branch:
 
 | Workflow | Runs when the push changes… | What it does |
 |---|---|---|
-| **Deploy backend** (`deploy-backend.yml`) | server code, `deploy/` files | Runs the tests → builds the server Docker image → pushes it to GitHub Container Registry (`ghcr.io/<owner>/primeprojects24-server`) → SSHes to the Swarm manager → `docker stack deploy`. If the new version doesn't start, Swarm rolls back to the previous one and the run fails. |
+| **Deploy backend** (`deploy-backend.yml`) | server code, `deploy/` files | Runs the tests → builds the server Docker image → copies it to the Swarm manager over SSH → pushes it to your registry → `docker stack deploy`. If the new version doesn't start, Swarm rolls back to the previous one and the run fails. |
 | **Build apps** (`build-apps.yml`) | `desktop/`, `mobile/` | Builds Windows `.exe` + `.msi`, Ubuntu `.deb` + `.AppImage`, Android `.apk` (universal + arm64) and publishes them as a GitHub Release. The **Downloads** table in the README always points to the newest one. |
 
 Both can also be started by hand: **Actions → (workflow) → Run workflow**.
@@ -24,42 +24,49 @@ git add .github deploy && git commit -m "CI/CD workflows" && git push
 
 ## 2. Prepare the server (once)
 
-Any Linux server with a public IP (Ubuntu 24.04 recommended, 2 GB RAM, disk for uploaded files).
+Your existing Docker Swarm server is used as it is — PrimeProjects24 runs next to your other apps
+as the stack `primeprojects24`:
 
-```sh
-# Docker
-curl -fsSL https://get.docker.com | sh
+- the image is built on GitHub, copied to the server over SSH, and pushed into **your own registry**;
+- the server listens on **port 8024** (change with the `APP_PORT` secret) on the swarm manager,
+  which also keeps the database and uploaded files (volume `primeprojects24_prime-data`);
+- **your existing reverse proxy** provides HTTPS for the domain and forwards to that port.
 
-# A user for deployments, allowed to run docker
-sudo adduser --disabled-password --gecos "" deploy
-sudo usermod -aG docker deploy
+**DNS:** point your domain (e.g. `projects.prime.lk`) at the server, like your other apps.
 
-# Make this machine a one-node swarm (add more nodes later with `docker swarm join-token worker`)
-sudo docker swarm init
+**Reverse proxy** — forward the domain to `http://127.0.0.1:8024`, allow uploads up to 110 MB and
+WebSockets. Examples:
 
-# Firewall: SSH, HTTP, HTTPS (HTTP is needed for the Let's Encrypt certificate)
-sudo ufw allow 22/tcp && sudo ufw allow 80/tcp && sudo ufw allow 443/tcp && sudo ufw allow 443/udp && sudo ufw enable
+Nginx:
+```nginx
+server {
+    server_name projects.prime.lk;
+    client_max_body_size 110m;
+    location / {
+        proxy_pass http://127.0.0.1:8024;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 1h;
+    }
+    # listen 443 ssl; + your certificate lines (e.g. certbot --nginx -d projects.prime.lk)
+}
 ```
 
-**DNS:** create an `A` record for your domain (e.g. `projects.prime.lk`) pointing to the server's IP
-**before** the first deploy, so Caddy can get the HTTPS certificate.
-
-**SSH key for GitHub** — on your own PC (Git Bash or PowerShell):
-
-```sh
-ssh-keygen -t ed25519 -N "" -C "github-deploy" -f pp24_deploy
-# copy the PUBLIC key to the server:
-#   on the server:  sudo -u deploy mkdir -p ~deploy/.ssh && sudo -u deploy nano ~deploy/.ssh/authorized_keys
-#   paste the contents of pp24_deploy.pub, save, then:  sudo chmod 600 ~deploy/.ssh/authorized_keys
-ssh-keyscan -p 22 <server-ip-or-name>      # output → secret DEPLOY_SSH_KNOWN_HOSTS
+Caddy:
+```
+projects.prime.lk {
+    request_body { max_size 110MB }
+    reverse_proxy 127.0.0.1:8024
+}
 ```
 
-The **private** key file `pp24_deploy` goes into the secret `DEPLOY_SSH_KEY`; then delete it from your PC.
+Traefik (if it runs inside the swarm): ask me to switch the stack to Traefik labels instead of a port.
 
-**Registry token** — the server must pull the private image from GitHub:
-GitHub → your profile → *Settings → Developer settings → Personal access tokens → Tokens (classic)* →
-*Generate new token (classic)*, scope **`read:packages`** only, no expiry (or set a reminder to renew).
-Fine-grained tokens don't work with the container registry.
+**Firewall:** port 8024 only needs to be reachable from the proxy — don't open it to the internet.
 
 ## 3. GitHub secrets
 
@@ -69,16 +76,19 @@ Repository → **Settings → Secrets and variables → Actions → New reposito
 
 | Secret | Required | Value |
 |---|---|---|
-| `DEPLOY_SSH_HOST` | ✅ | Server IP or hostname, e.g. `203.0.113.10` |
-| `DEPLOY_SSH_PORT` | – | SSH port if not `22` |
-| `DEPLOY_SSH_USER` | ✅ | `deploy` (must be in the `docker` group, on a **manager** node) |
-| `DEPLOY_SSH_KEY` | ✅ | The whole **private** key file (`-----BEGIN OPENSSH PRIVATE KEY----- …`) |
-| `DEPLOY_SSH_KNOWN_HOSTS` | ✅ | Output of `ssh-keyscan <server>` (protects against a fake server) |
-| `GHCR_PULL_USER` | ✅ | The GitHub username that created the token below |
-| `GHCR_PULL_TOKEN` | ✅ | Classic personal access token with `read:packages` |
-| `DOMAIN` | ✅ | Domain only, e.g. `projects.prime.lk` (no `https://`) |
+| `DEPLOY_SSH_HOST` | ✅ | Server IP or hostname (a swarm **manager**) |
+| `DEPLOY_SSH_PORT` | – | SSH port, if not `22` |
+| `DEPLOY_SSH_USER` | ✅ | SSH user — `root`, or a user in the `docker` group |
+| `DEPLOY_SSH_PASSWORD` | ✅ | That user's SSH password |
+| `DEPLOY_SSH_KNOWN_HOSTS` | recommended | Output of `ssh-keyscan -p 22 <server>` — protects against a fake server. If missing, the workflow trusts whatever key the server shows. |
+| `REGISTRY` | ✅ | Your registry as seen **from the server**, e.g. `localhost:5000` (no `https://`) |
+| `REGISTRY_USER` | – | Only if your registry needs a login |
+| `REGISTRY_PASSWORD` | – | Only if your registry needs a login |
+| `APP_PORT` | – | Port the server listens on, default `8024` (pick a free one) |
 | `SERVER_ENV` | ✅ | The complete production `.env` — see below |
 | `FIREBASE_SERVICE_ACCOUNT_JSON` | – | Whole content of the Firebase **service-account** JSON (Firebase console → Project settings → Service accounts → Generate new private key). Without it phones get no push notifications. |
+
+(Prefer an SSH key later? Put the private key in `DEPLOY_SSH_KEY` and delete `DEPLOY_SSH_PASSWORD`.)
 
 **`SERVER_ENV`** — paste a full `.env` (same format as `.env.example`). For production:
 
@@ -130,17 +140,16 @@ git checkout -b deploy        # first time; later: git checkout deploy && git me
 git push -u origin deploy
 ```
 
-Watch it under **Actions**. The first backend run takes ~10 minutes (Rust build); later runs are cached.
+Watch it under **Actions**. A backend run takes about 10–15 minutes (Rust build + copying the image).
 After the first deploy:
 
 1. The Super Admin's one-time password is emailed to `SUPER_ADMIN_EMAIL`.
-2. Open the desktop app, enter `https://<DOMAIN>`, sign in, set your password.
-3. Packages: GitHub → your profile/org → **Packages → primeprojects24-server** stays private.
+2. Open the desktop app, enter your `PUBLIC_URL`, sign in, set your password.
 
 ## Day-to-day
 
 - **Update:** merge into `deploy` and push. Only the parts that changed are rebuilt.
-- **Change settings** (`SERVER_ENV`, Firebase, domain): edit the secret, then *Actions → Deploy backend → Run workflow*.
+- **Change settings** (`SERVER_ENV`, Firebase, port): edit the secret, then *Actions → Deploy backend → Run workflow*.
 - **Logs:** `ssh deploy@server` → `docker service logs -f primeprojects24_server`
 - **Status:** `docker stack services primeprojects24`
 - **Roll back:** *Actions* → an earlier successful *Deploy backend* run → *Re-run all jobs*
@@ -149,7 +158,7 @@ After the first deploy:
   `0 2 * * * $HOME/primeprojects24/backup.sh $HOME/backups >> $HOME/backup.log 2>&1`
   — and copy `~/backups` off the server regularly.
 - **Data** lives in the Docker volume `primeprojects24_prime-data` on the node labelled
-  `pp24.data=true` (the manager, set automatically on the first deploy). The server runs as one
+  `pp24.data=true` (the manager you deploy to, labelled automatically on the first deploy). The server runs as one
   replica on purpose (SQLite); don't scale it.
 
 ## Files
@@ -157,9 +166,9 @@ After the first deploy:
 | File | Purpose |
 |---|---|
 | `deploy/Dockerfile` | Server image (Rust build → small Debian image) |
-| `deploy/stack.yml` | Swarm stack: server + Caddy (HTTPS) |
-| `deploy/Caddyfile` | Reverse proxy, 110 MB upload limit, certificates for `{$DOMAIN}` |
-| `deploy/swarm-deploy.sh` | Runs on the manager: secrets/configs by content hash, node label, deploy, fail on rollback |
+| `deploy/stack.yml` | Swarm stack: the server, on `APP_PORT` |
+| `deploy/swarm-deploy.sh` | Runs on the manager: push to your registry, Firebase secret, node label, deploy, fail on rollback |
+| `deploy/Caddyfile` | Only for the docker-compose setup |
 | `deploy/backup.sh` | Nightly database + files backup |
 | `deploy/docker-compose.yml` | Alternative single-server setup without Swarm |
 | `deploy/github-workflows/*.yml` | The workflows (install with `install-github-workflows.cmd`) |

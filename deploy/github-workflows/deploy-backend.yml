@@ -1,4 +1,5 @@
-# Backend: test → build Docker image (GitHub Container Registry) → deploy to Docker Swarm.
+# Backend: test → build Docker image → copy it to the swarm manager over SSH → push to your
+# registry → docker stack deploy.
 # Runs on every push to the `deploy` branch that touches the server, and from the Actions tab.
 # Secrets it needs: see docs/DEPLOYMENT.md.
 name: Deploy backend
@@ -12,7 +13,6 @@ on:
       - "Cargo.lock"
       - "deploy/Dockerfile"
       - "deploy/stack.yml"
-      - "deploy/Caddyfile"
       - "deploy/swarm-deploy.sh"
       - ".dockerignore"
       - "tests/api_test.py"
@@ -25,7 +25,6 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   test:
@@ -42,42 +41,14 @@ jobs:
           pip install --quiet requests websocket-client
           python3 tests/api_test.py target/debug/prime-server
 
-  image:
-    needs: test
-    runs-on: ubuntu-latest
-    outputs:
-      image: ${{ steps.name.outputs.image }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: name
-        run: |
-          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/primeprojects24-server"
-          echo "repo=$repo" >> "$GITHUB_OUTPUT"
-          echo "image=$repo:${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/Dockerfile
-          push: true
-          tags: |
-            ${{ steps.name.outputs.image }}
-            ${{ steps.name.outputs.repo }}:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
   deploy:
-    needs: image
+    needs: test
     runs-on: ubuntu-latest
     env:
       SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
       SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT || '22' }}
       SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+      SSHPASS: ${{ secrets.DEPLOY_SSH_PASSWORD }}
       DEPLOY_DIR: primeprojects24      # folder in the SSH user's home on the manager
     steps:
       - uses: actions/checkout@v4
@@ -85,19 +56,20 @@ jobs:
       - name: Check secrets
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          KNOWN: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           SERVER_ENV: ${{ secrets.SERVER_ENV }}
-          DOMAIN: ${{ secrets.DOMAIN }}
-          GHCR_PULL_USER: ${{ secrets.GHCR_PULL_USER }}
-          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
         run: |
           missing=""
-          for v in SSH_HOST SSH_USER SSH_KEY KNOWN SERVER_ENV DOMAIN GHCR_PULL_USER GHCR_PULL_TOKEN; do
-            [ -n "${!v}" ] || missing="$missing $v"
-          done
+          for v in SSH_HOST SSH_USER SERVER_ENV; do [ -n "${!v}" ] || missing="$missing $v"; done
+          [ -n "$SSHPASS$SSH_KEY" ] || missing="$missing DEPLOY_SSH_PASSWORD(or DEPLOY_SSH_KEY)"
           if [ -n "$missing" ]; then
             echo "::error::Missing repository secrets for:$missing (see docs/DEPLOYMENT.md)"; exit 1
           fi
+
+      - name: Build the server image
+        run: |
+          tag="primeprojects24-server:${GITHUB_SHA::12}"
+          echo "LOCAL_IMAGE=$tag" >> "$GITHUB_ENV"
+          docker build -f deploy/Dockerfile -t "$tag" .
 
       - name: Set up SSH
         env:
@@ -105,49 +77,69 @@ jobs:
           KNOWN: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
         run: |
           install -m 700 -d ~/.ssh
-          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
-          printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
-          cat > ~/.ssh/config <<CFG
-          Host manager
-            HostName $SSH_HOST
-            Port $SSH_PORT
-            User $SSH_USER
-            IdentityFile ~/.ssh/deploy_key
-            IdentitiesOnly yes
-            StrictHostKeyChecking yes
-            ServerAliveInterval 30
-          CFG
-          ssh manager "mkdir -p '$DEPLOY_DIR' && chmod 700 '$DEPLOY_DIR'"
+          if [ -n "$KNOWN" ]; then
+            printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts
+          else
+            echo "::warning::DEPLOY_SSH_KNOWN_HOSTS not set: trusting the server's current host key."
+            ssh-keyscan -p "$SSH_PORT" "$SSH_HOST" > ~/.ssh/known_hosts 2>/dev/null
+          fi
+          {
+            echo "Host manager"
+            echo "  HostName $SSH_HOST"
+            echo "  Port $SSH_PORT"
+            echo "  User $SSH_USER"
+            echo "  StrictHostKeyChecking yes"
+            echo "  ServerAliveInterval 30"
+          } > ~/.ssh/config
+          if [ -n "$SSH_KEY" ]; then
+            printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+            printf '  IdentityFile ~/.ssh/deploy_key\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+            printf '#!/bin/sh\nexec ssh "$@"\n' | sudo tee /usr/local/bin/xssh > /dev/null
+          else
+            sudo apt-get install -y -qq sshpass > /dev/null
+            printf '  PreferredAuthentications password,keyboard-interactive\n  PubkeyAuthentication no\n' >> ~/.ssh/config
+            printf '#!/bin/sh\nexec sshpass -e ssh "$@"\n' | sudo tee /usr/local/bin/xssh > /dev/null
+          fi
+          sudo chmod +x /usr/local/bin/xssh
+          xssh manager "mkdir -p '$DEPLOY_DIR' && chmod 700 '$DEPLOY_DIR' && docker info --format 'Docker {{.ServerVersion}}, swarm {{.Swarm.LocalNodeState}}'"
+
+      - name: Send the image to the server
+        run: docker save "$LOCAL_IMAGE" | gzip -1 | xssh manager "gunzip | docker load"
 
       - name: Upload stack files and settings
         env:
           SERVER_ENV: ${{ secrets.SERVER_ENV }}
           FIREBASE_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
         run: |
-          scp deploy/stack.yml deploy/Caddyfile deploy/swarm-deploy.sh deploy/backup.sh "manager:$DEPLOY_DIR/"
-          printf '%s\n' "$SERVER_ENV" | ssh manager "umask 077 && cat > '$DEPLOY_DIR/.env'"
+          for f in stack.yml swarm-deploy.sh backup.sh; do
+            xssh manager "cat > '$DEPLOY_DIR/$f'" < "deploy/$f"
+          done
+          printf '%s\n' "$SERVER_ENV" | xssh manager "umask 077 && cat > '$DEPLOY_DIR/.env'"
           if [ -z "$FIREBASE_JSON" ]; then FIREBASE_JSON='{}'; fi    # optional: '{}' means push off
-          printf '%s\n' "$FIREBASE_JSON" | ssh manager "umask 077 && cat > '$DEPLOY_DIR/fcm-service-account.json'"
+          printf '%s\n' "$FIREBASE_JSON" | xssh manager "umask 077 && cat > '$DEPLOY_DIR/fcm-service-account.json'"
 
       - name: Deploy to Docker Swarm
         env:
-          IMAGE: ${{ needs.image.outputs.image }}
-          DOMAIN: ${{ secrets.DOMAIN }}
-          GHCR_USER: ${{ secrets.GHCR_PULL_USER }}
-          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+          REGISTRY: ${{ secrets.REGISTRY }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+          APP_PORT: ${{ secrets.APP_PORT || '8024' }}
         run: |
           # Values go over stdin, not the command line, so they never show up in `ps` on the server.
           {
-            printf 'export IMAGE=%q DOMAIN=%q GHCR_USER=%q GHCR_TOKEN=%q\n' "$IMAGE" "$DOMAIN" "$GHCR_USER" "$GHCR_TOKEN"
-            printf 'cd %q && chmod +x swarm-deploy.sh && ./swarm-deploy.sh\n' "$DEPLOY_DIR"
-          } | ssh manager bash -s
+            printf 'export LOCAL_IMAGE=%q REGISTRY=%q REGISTRY_USER=%q REGISTRY_PASSWORD=%q APP_PORT=%q\n' \
+              "$LOCAL_IMAGE" "$REGISTRY" "$REGISTRY_USER" "$REGISTRY_PASSWORD" "$APP_PORT"
+            printf 'cd %q && chmod +x swarm-deploy.sh backup.sh && ./swarm-deploy.sh\n' "$DEPLOY_DIR"
+          } | xssh manager bash -s
 
       - name: Check the site answers
         env:
-          DOMAIN: ${{ secrets.DOMAIN }}
+          SERVER_ENV: ${{ secrets.SERVER_ENV }}
         run: |
+          url=$(printf '%s\n' "$SERVER_ENV" | sed -n 's/^[[:space:]]*PUBLIC_URL[[:space:]]*=[[:space:]]*"\{0,1\}\([^"[:space:]]*\).*/\1/p' | head -n1)
+          [ -n "$url" ] || { echo "PUBLIC_URL not in SERVER_ENV; skipping."; exit 0; }
           for i in $(seq 1 20); do
-            if curl -fsS "https://$DOMAIN/api/public-config" >/dev/null; then echo "https://$DOMAIN is up"; exit 0; fi
+            if curl -fsS "$url/api/public-config" >/dev/null; then echo "$url is up"; exit 0; fi
             sleep 6
           done
-          echo "::warning::https://$DOMAIN did not answer yet (DNS or certificate may still be settling)."
+          echo "::warning::$url did not answer — check that your reverse proxy forwards it to port ${{ secrets.APP_PORT || '8024' }}."

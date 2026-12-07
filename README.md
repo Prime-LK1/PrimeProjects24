@@ -33,7 +33,7 @@ To hand the apps to others, download the files from the release and share them (
 | Shared types (`crates/shared`) | Rust | ✅ |
 | Desktop app (`desktop/`) | Tauri 2 (Windows, Ubuntu) — see [desktop/README.md](desktop/README.md) | ✅ |
 | Mobile app (`mobile/`) | Flutter (Android, iOS-ready) — see [mobile/README.md](mobile/README.md) | ✅ |
-| Deployment | Docker Swarm + Caddy, GitHub Actions — see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | ✅ |
+| Deployment | Docker Swarm, GitHub Actions — see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | ✅ |
 
 **Testing on Windows: see [TESTING.md](TESTING.md)** — double-click `run-server.cmd`, then `run-desktop.cmd`.
 
@@ -77,7 +77,7 @@ deploys it to Docker Swarm, and builds the desktop and Android apps into a new r
 (the Downloads links above). One-time setup and the list of GitHub secrets:
 **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**.
 
-Single server without Swarm: `docker compose -f deploy/docker-compose.yml up -d --build`.
+Single server without Swarm (includes Caddy for HTTPS): `docker compose -f deploy/docker-compose.yml up -d --build`.
 
 ## Rules
 

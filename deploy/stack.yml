@@ -1,13 +1,13 @@
 # Docker Swarm stack for the PrimeProjects24 server.
-# Deployed automatically by .github/workflows/deploy-backend.yml (push to the `deploy` branch).
-# Manual deploy on the swarm manager (from the folder holding this file, .env and Caddyfile):
-#   export IMAGE=ghcr.io/<owner>/primeprojects24-server:latest DOMAIN=projects.prime.lk \
-#          CADDY_CONFIG=caddy_manual FCM_SECRET=fcm_manual FCM_FILE=
-#   docker stack deploy -c stack.yml --with-registry-auth primeprojects24
+# Deployed by .github/workflows/deploy-backend.yml (push to the `deploy` branch) via swarm-deploy.sh.
 #
-# The server keeps its SQLite database and uploaded files in the `prime-data` volume, so it
-# runs as ONE replica pinned to the node labelled pp24.data=true (the workflow labels the
-# manager the first time). Never scale it above 1.
+# The server listens on APP_PORT (default 8024) on the swarm node that holds its data.
+# Point the HTTPS reverse proxy you already run (Nginx / Traefik / Caddy …) at
+# http://<that node>:APP_PORT — see docs/DEPLOYMENT.md. Uploads up to 110 MB and WebSockets
+# (/api/ws) must be allowed through the proxy.
+#
+# The SQLite database and uploaded files live in the `prime-data` volume, so the server runs as
+# ONE replica pinned to the node labelled pp24.data=true. Never scale it above 1.
 
 services:
   server:
@@ -17,12 +17,13 @@ services:
       DATA_DIR: /data
       BIND_ADDR: 0.0.0.0:8080
       FCM_SERVICE_ACCOUNT_FILE: ${FCM_FILE:-}
+    ports:
+      - { target: 8080, published: "${APP_PORT:-8024}", protocol: tcp, mode: host }
     volumes:
       - prime-data:/data
     secrets:
       - source: fcm
         target: fcm-service-account.json
-    networks: [internal]
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /api/public-config HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q \" 200 \" <&3'"]
       interval: 30s
@@ -31,7 +32,6 @@ services:
       start_period: 20s
     deploy:
       replicas: 1
-      endpoint_mode: dnsrr       # one replica: plain DNS, no virtual IP
       placement:
         constraints: [node.labels.pp24.data == true]
       update_config:
@@ -44,45 +44,10 @@ services:
         condition: any
         delay: 5s
 
-  caddy:                          # HTTPS with automatic Let's Encrypt certificates
-    image: caddy:2
-    environment:
-      DOMAIN: ${DOMAIN:?DOMAIN is required}
-    ports:
-      - { target: 80, published: 80, protocol: tcp, mode: host }
-      - { target: 443, published: 443, protocol: tcp, mode: host }
-      - { target: 443, published: 443, protocol: udp, mode: host }
-    configs:
-      - source: caddyfile
-        target: /etc/caddy/Caddyfile
-    volumes:
-      - caddy-data:/data
-      - caddy-config:/config
-    networks: [internal]
-    deploy:
-      replicas: 1
-      placement:
-        constraints: [node.labels.pp24.data == true]
-      update_config:
-        order: stop-first        # host ports can't be shared
-      restart_policy:
-        condition: any
-
-networks:
-  internal:
-    driver: overlay
-
 volumes:
   prime-data:
-  caddy-data:
-  caddy-config:
 
-# Swarm configs and secrets can't change in place, so the workflow names them by content hash.
-configs:
-  caddyfile:
-    name: ${CADDY_CONFIG:?CADDY_CONFIG is required}
-    file: ./Caddyfile
-
+# Secrets can't change in place, so the deploy script names this one by content hash.
 secrets:
   fcm:
     name: ${FCM_SECRET:?FCM_SECRET is required}
