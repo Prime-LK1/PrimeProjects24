@@ -65,27 +65,17 @@ export function mount(main) {
       h("button.btn.danger", { onclick: signOut }, "Sign out")))));
 }
 
-const isLocal = (url) => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(url);
-
 /** QR code the phone scans to sign in as me (single use, valid 2 minutes). */
 async function showPhoneQr() {
-  // The phone can't use "localhost": suggest the server's public address instead.
-  const suggested = !isLocal(session.server) ? session.server : (state.config.public_url && !isLocal(state.config.public_url) ? state.config.public_url : "");
-  const server = h("input.input", { value: suggested, placeholder: "http://192.168.1.25:8080" });
   const qrBox = h("div", { style: { display: "flex", justifyContent: "center", minHeight: "260px", alignItems: "center", background: "#fff", borderRadius: "8px" } });
   const status = h("div.small.muted", { style: { textAlign: "center" } });
-  const hint = h("div.small.muted", "The address your phone uses to reach the server. On your office network use this computer's IP address (see TESTING.md), not localhost.");
   let timer = null, closed = false;
 
   async function generate() {
     clearInterval(timer);
-    if (!/^https?:\/\//.test(server.value.trim())) {
-      clear(qrBox, h("div.small.muted", { style: { padding: "20px", textAlign: "center", color: "#555" } }, "Enter the server address your phone should use, then press “New code”."));
-      return;
-    }
-    if (isLocal(server.value)) toast("“localhost” only works on this computer — your phone needs the computer's network address", "error");
     try {
-      const r = await post("/auth/qr", { server: server.value.trim() });
+      // The phone app has the server address built in; it's included in the code only as a check.
+      const r = await post("/auth/qr", { server: session.server });
       qrBox.innerHTML = r.svg;
       const svg = qrBox.querySelector("svg");
       if (svg) { svg.setAttribute("width", "260"); svg.setAttribute("height", "260"); }
@@ -113,8 +103,7 @@ async function showPhoneQr() {
       h("li", "Open PrimeProjects24 on your phone."),
       h("li", "On the sign-in screen tap “Scan QR from desktop”."),
       h("li", "Point the camera at this code.")),
-    qrBox, status,
-    h("label.field", "Server address for the phone", server), hint), [
+    qrBox, status), [
     { label: "New code", onClick: async () => { await generate(); return false; } },
     { label: "Close" },
   ], { width: 420 });

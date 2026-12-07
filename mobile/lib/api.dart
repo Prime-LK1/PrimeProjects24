@@ -21,8 +21,15 @@ class Api {
   Api._();
   static final Api instance = Api._();
 
-  static const _kServer = 'pp24.server', _kAuth = 'pp24.auth';
-  String server = 'http://10.0.2.2:8080'; // Android emulator → the PC's localhost
+  static const _kAuth = 'pp24.auth';
+
+  /// Server address, fixed at build time: `--dart-define=SERVER_URL=https://…` (GitHub secret
+  /// APP_SERVER_URL). The default reaches the PC's localhost from the Android emulator.
+  static final String serverUrl = const String.fromEnvironment(
+    'SERVER_URL',
+    defaultValue: 'http://10.0.2.2:8080',
+  ).trim().replaceAll(RegExp(r'/+$'), '');
+  final String server = serverUrl;
   String? access, refresh;
   int expiresAt = 0;
   VoidCallback? onSignedOut;
@@ -41,7 +48,7 @@ class Api {
 
   Future<void> load() async {
     final p = await SharedPreferences.getInstance();
-    server = p.getString(_kServer) ?? server;
+    p.remove('pp24.server'); // the address used to be typed in by users; now it's built in
     final raw = _mobile ? await _secure.read(key: _kAuth) : p.getString(_kAuth);
     if (raw != null) {
       final parts = raw.split('\n');
@@ -51,11 +58,6 @@ class Api {
         expiresAt = int.tryParse(parts[2]) ?? 0;
       }
     }
-  }
-
-  Future<void> setServer(String url) async {
-    server = url.trim().replaceAll(RegExp(r'/+$'), '');
-    (await SharedPreferences.getInstance()).setString(_kServer, server);
   }
 
   bool get signedIn => refresh != null;
@@ -126,7 +128,7 @@ class Api {
         options: Options(method: method, headers: authHeader, contentType: 'application/json'),
       );
     } on DioException {
-      throw ApiException(0, 'Cannot reach the server. Check your connection and the server address.');
+      throw ApiException(0, 'Cannot reach the server. Check your internet connection.');
     }
     if (r.statusCode == 401 && retry && refresh != null) {
       await refreshTokens();

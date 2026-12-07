@@ -144,8 +144,7 @@ async function boot() {
         // Server unreachable: show a retry screen instead of signing out.
         return clear(document.getElementById("app"), h("div.auth", h("div.auth-card",
           h("img.logo", { src: "img/logo.png" }), h("p.title", e.message),
-          h("button.btn.primary", { onclick: boot }, "Try again"),
-          h("button.link", { onclick: () => { clearSession(); boot(); } }, "Sign in to a different server"))));
+          h("button.btn.primary", { onclick: boot }, "Try again"))));
       }
       clearSession();
     }

@@ -170,6 +170,13 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running PrimeProjects24");
+        .build(tauri::generate_context!())
+        .expect("error while building PrimeProjects24")
+        .run(|_app, _event| {
+            // macOS: clicking the Dock icon brings the window back after it was closed to the menu bar.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                show_main(_app);
+            }
+        });
 }

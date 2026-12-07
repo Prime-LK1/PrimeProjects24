@@ -46,7 +46,7 @@ class _QrLoginScreenState extends State<QrLoginScreen> {
         error = null;
       });
       try {
-        await api.setServer(qr.server);
+        // The server address is built into the app; the one in the code is ignored.
         final t = await api.req('POST', '/auth/qr/redeem', body: {'token': qr.token}, retry: false);
         final user = await api.saveTokens(Map<String, dynamic>.from(t));
         if (!mounted) return;

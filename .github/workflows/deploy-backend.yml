@@ -111,7 +111,7 @@ jobs:
           SERVER_ENV: ${{ secrets.SERVER_ENV }}
           FIREBASE_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
         run: |
-          for f in stack.yml swarm-deploy.sh backup.sh; do
+          for f in stack.yml swarm-deploy.sh backup.sh setup-nginx-pp2.sh; do
             xssh manager "cat > '$DEPLOY_DIR/$f'" < "deploy/$f"
           done
           printf '%s\n' "$SERVER_ENV" | xssh manager "umask 077 && cat > '$DEPLOY_DIR/.env'"
@@ -129,7 +129,7 @@ jobs:
           {
             printf 'export LOCAL_IMAGE=%q REGISTRY=%q REGISTRY_USER=%q REGISTRY_PASSWORD=%q APP_PORT=%q\n' \
               "$LOCAL_IMAGE" "$REGISTRY" "$REGISTRY_USER" "$REGISTRY_PASSWORD" "$APP_PORT"
-            printf 'cd %q && chmod +x swarm-deploy.sh backup.sh && ./swarm-deploy.sh\n' "$DEPLOY_DIR"
+            printf 'cd %q && chmod +x swarm-deploy.sh backup.sh setup-nginx-pp2.sh && ./swarm-deploy.sh\n' "$DEPLOY_DIR"
           } | xssh manager bash -s
 
       - name: Check the site answers

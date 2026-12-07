@@ -1,6 +1,6 @@
 // Sign-in, first-login password change, and "forgot password".
 
-import { session, setServer, login, changePassword, post, loadMe, adoptTokens, publicConfig } from "../api.js";
+import { session, login, changePassword, post, loadMe, adoptTokens, publicConfig } from "../api.js";
 import { h, clear } from "../ui.js";
 
 export function renderAuth(root, onSignedIn) {
@@ -21,23 +21,24 @@ function renderLogin(root, onSignedIn, notice) {
   const err = h("div.error-text");
   const email = h("input.input", { type: "email", placeholder: "you@company.com", autocomplete: "username", value: localStorage.getItem("pp24.lastEmail") || "" });
   const pw = h("input.input", { type: "password", placeholder: "Password", autocomplete: "current-password" });
-  const server = h("input.input", { value: session.server, placeholder: "https://projects.prime.lk" });
-  const signupRow = h("div.small.muted", { style: { textAlign: "center" } }, "New here? Your administrator creates your account and emails you a one-time password.");
-  // Offer "Create an account" only if this server allows self-registration.
+  const signupRow = h("div.small.muted", { style: { textAlign: "center" } });
+  // "Create an account" — shown when the server allows self-registration.
   const refreshSignup = async () => {
-    const cfg = await publicConfig(server.value || session.server);
-    if (cfg && cfg.signup_mode !== "off") {
-      clear(signupRow, "New here? ", h("button.link", { type: "button", onclick: () => { setServer(server.value || session.server); renderRegister(root, onSignedIn, cfg); } }, "Create an account"));
+    const cfg = await publicConfig();
+    if (!cfg) {
+      clear(signupRow, "Can't reach the server right now. ",
+        h("button.link", { type: "button", onclick: refreshSignup }, "Try again"));
+    } else if (cfg.signup_mode !== "off") {
+      clear(signupRow, "New here? ", h("button.link", { type: "button", onclick: () => renderRegister(root, onSignedIn, cfg) }, "Create an account"));
+    } else {
+      clear(signupRow, "New here? Ask an administrator to create your account.");
     }
   };
-  server.addEventListener("change", refreshSignup);
   refreshSignup();
-  const serverBox = h("label.field.hidden", "Server address", server);
   const btn = h("button.btn.primary", { type: "submit" }, "Sign in");
   btn.onclick = async () => {
     err.textContent = "";
     if (!email.value || !pw.value) return (err.textContent = "Enter your email and password.");
-    setServer(server.value || session.server);
     busy(btn, true, "Sign in");
     try {
       localStorage.setItem("pp24.lastEmail", email.value.trim());
@@ -54,10 +55,9 @@ function renderLogin(root, onSignedIn, notice) {
     notice ? h("div.small", { style: { color: "var(--st-completed)" } }, notice) : null,
     h("label.field", "Email", email),
     h("label.field", "Password", pw),
-    serverBox, err, btn,
-    h("div.row", { style: { justifyContent: "space-between" } },
-      h("button.link.small", { type: "button", onclick: () => renderForgot(root, onSignedIn, email.value) }, "Forgot password?"),
-      h("button.link.small", { type: "button", onclick: () => serverBox.classList.toggle("hidden") }, "Server settings")),
+    err, btn,
+    h("div.row", { style: { justifyContent: "center" } },
+      h("button.link.small", { type: "button", onclick: () => renderForgot(root, onSignedIn, email.value) }, "Forgot password?")),
     signupRow));
   (email.value ? pw : email).focus();
 }

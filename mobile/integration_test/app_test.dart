@@ -22,10 +22,12 @@ final dio = Dio(BaseOptions(baseUrl: '$server/api', validateStatus: (_) => true)
 
 Future<void> launch(WidgetTester tester) async {
   final state = AppState();
-  await tester.pumpWidget(RepaintBoundary(
-    key: rootKey,
-    child: ChangeNotifierProvider.value(value: state, child: const PrimeApp()),
-  ));
+  await tester.pumpWidget(
+    RepaintBoundary(
+      key: rootKey,
+      child: ChangeNotifierProvider.value(value: state, child: const PrimeApp()),
+    ),
+  );
   await state.boot();
   await tester.pump();
 }
@@ -87,9 +89,8 @@ void main() {
     // ---------- sign in ----------
     await launch(tester);
     await waitFor(tester, find.text('Sign in to PrimeProjects24'));
-    await tester.tap(find.text('Server settings'));
-    await settle(tester);
-    await type(tester, 'Server address', server);
+    expect(find.text('Server settings'), findsNothing); // address is built in (SERVER_URL)
+    await waitFor(tester, find.text('Create an account'));
     await type(tester, 'Email', 'mala@prime.lk');
     await type(tester, 'Password', 'wrong');
     await tester.tap(find.widgetWithText(FilledButton, 'Sign in'));
@@ -149,8 +150,11 @@ void main() {
     // ---------- chats: live message, reply, seen ticks, message info ----------
     await tester.tap(find.text('Chats'));
     await waitFor(tester, find.text('Kasun Silva'));
-    await dio.post('/conversations/$dmId/messages',
-        data: {'body': 'Sent you the draft just now.'}, options: Options(headers: {'Authorization': 'Bearer $kasToken'}));
+    await dio.post(
+      '/conversations/$dmId/messages',
+      data: {'body': 'Sent you the draft just now.'},
+      options: Options(headers: {'Authorization': 'Bearer $kasToken'}),
+    );
     await waitFor(tester, find.text('Sent you the draft just now.'));
     await shot('m07-chats');
     await tapText(tester, 'Kasun Silva');
@@ -159,7 +163,11 @@ void main() {
     await tester.tap(find.byTooltip('Send'));
     await waitFor(tester, find.text('Thanks Kasun, reviewing now.'));
     expect(find.text(' ✓'), findsWidgets);
-    await dio.post('/conversations/$dmId/read', data: {}, options: Options(headers: {'Authorization': 'Bearer $kasToken'}));
+    await dio.post(
+      '/conversations/$dmId/read',
+      data: {},
+      options: Options(headers: {'Authorization': 'Bearer $kasToken'}),
+    );
     await waitFor(tester, find.text('Seen'));
     expect(find.text(' ✓✓'), findsWidgets);
     await shot('m08-chat-seen');

@@ -11,13 +11,12 @@ The app stays signed in (the session renews itself whenever the app is used).
 
 1. Copy `PrimeProjects24-android.apk` (from the `dist` folder, or the file I sent) to the phone and open it.
    Android asks to allow installing from this source — allow it once.
-2. Open PrimeProjects24 and sign in, either:
-   - **Scan QR from desktop:** on the computer open *Settings → Sign in on your phone*, enter the server
-     address your phone can reach (e.g. `http://192.168.1.25:8080`), and scan; or
-   - type your email and password, with **Server settings** set to that same address.
+2. Open PrimeProjects24 and sign in with email and password (or **Create an account**), or tap
+   **Scan QR from desktop** and scan the code from the desktop app (*Settings → Sign in on your phone*).
 
-The phone must reach the server: same Wi-Fi as the server PC (use the PC's IP address,
-see `TESTING.md` step 6), or the server's public `https://` address once it's deployed.
+The server address is built into the APK: `--dart-define=SERVER_URL=…` (the GitHub build uses the
+`APP_SERVER_URL` secret; `build-mobile-apk.cmd` asks for it). Without it the app uses
+`http://10.0.2.2:8080`, which is the PC's localhost from the Android emulator.
 
 ## Notifications
 

@@ -4,18 +4,17 @@ export const bus = new EventTarget();
 export const emit = (type, detail) => bus.dispatchEvent(new CustomEvent(type, { detail }));
 export const on = (type, fn) => bus.addEventListener(type, (e) => fn(e.detail));
 
-const K_SERVER = "pp24.server", K_AUTH = "pp24.auth";
+import { SERVER_URL } from "./config.js";
+
+const K_AUTH = "pp24.auth";
+localStorage.removeItem("pp24.server"); // server address used to be typed in by users; now it's built in
 
 export const session = {
-  server: localStorage.getItem(K_SERVER) || "http://localhost:8080",
+  // Fixed at build time (config.js). "pp24.devServer" is only for automated tests.
+  server: (localStorage.getItem("pp24.devServer") || SERVER_URL).trim().replace(/\/+$/, ""),
   auth: JSON.parse(localStorage.getItem(K_AUTH) || "null"), // {access, refresh, expiresAt}
   user: null,
 };
-
-export function setServer(url) {
-  session.server = url.trim().replace(/\/+$/, "");
-  localStorage.setItem(K_SERVER, session.server);
-}
 
 export class ApiError extends Error {
   constructor(status, code, message) { super(message); this.status = status; this.code = code; }

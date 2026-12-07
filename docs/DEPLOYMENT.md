@@ -5,7 +5,7 @@ Everything runs from GitHub Actions when you push to the **`deploy`** branch:
 | Workflow | Runs when the push changes… | What it does |
 |---|---|---|
 | **Deploy backend** (`deploy-backend.yml`) | server code, `deploy/` files | Runs the tests → builds the server Docker image → copies it to the Swarm manager over SSH → pushes it to your registry → `docker stack deploy`. If the new version doesn't start, Swarm rolls back to the previous one and the run fails. |
-| **Build apps** (`build-apps.yml`) | `desktop/`, `mobile/` | Builds Windows `.exe` + `.msi`, Ubuntu `.deb` + `.AppImage`, Android `.apk` (universal + arm64) and publishes them as a GitHub Release. The **Downloads** table in the README always points to the newest one. |
+| **Build apps** (`build-apps.yml`) | `desktop/`, `mobile/` | Builds Windows `.exe` + `.msi`, macOS `.dmg`, Ubuntu `.deb` + `.AppImage`, Android `.apk` (universal + arm64) and publishes them as a GitHub Release. The **Downloads** table in the README always points to the newest one. |
 
 Both can also be started by hand: **Actions → (workflow) → Run workflow**.
 
@@ -34,8 +34,17 @@ as the stack `primeprojects24`:
 
 **DNS:** point your domain (e.g. `projects.prime.lk`) at the server, like your other apps.
 
-**Reverse proxy** — forward the domain to `http://127.0.0.1:8024`, allow uploads up to 110 MB and
-WebSockets. Examples:
+**Reverse proxy** — on Prime's server (Nginx, `pelaautomation.app`) run once, after the first deploy:
+
+```sh
+sudo bash ~/primeprojects24/setup-nginx-pp2.sh
+```
+
+It checks the backend, then adds only the `/pp2/` route to the existing HTTPS site (backup first,
+`nginx -t`, automatic undo on any error) — other sites are not touched. The backend is then at
+**`https://pelaautomation.app/pp2`** (API under `/pp2/api/…`). Other servers / domains:
+`sudo DOMAIN=example.com APP_PORT=8024 bash setup-nginx-pp2.sh`, or configure it by hand — forward the
+domain to `http://127.0.0.1:8024`, allow uploads up to 110 MB and WebSockets. Examples:
 
 Nginx:
 ```nginx
@@ -93,7 +102,7 @@ Repository → **Settings → Secrets and variables → Actions → New reposito
 **`SERVER_ENV`** — paste a full `.env` (same format as `.env.example`). For production:
 
 ```ini
-PUBLIC_URL=https://projects.prime.lk
+PUBLIC_URL=https://pelaautomation.app/pp2
 JWT_SECRET=<64+ random characters — NOT the one from your test .env>
 SUPER_ADMIN_EMAIL=pela.eng.it@gmail.com
 SUPER_ADMIN_NAME="Prime Admin"
@@ -119,6 +128,7 @@ A random `JWT_SECRET`: `openssl rand -base64 48` (or any password generator, 64 
 
 | Secret | Required | Value |
 |---|---|---|
+| `APP_SERVER_URL` | ✅ | Server address built into every app: `https://pelaautomation.app/pp2` (same as `PUBLIC_URL`). Users never type it. Changing it needs a new app build. |
 | `ANDROID_KEYSTORE_BASE64` | ✅ * | Whole content of `secrets/prime-release.jks.base64.txt` |
 | `ANDROID_KEYSTORE_PASSWORD` | ✅ * | From `secrets/README-android-signing.txt` |
 | `ANDROID_KEY_ALIAS` | ✅ * | `primeprojects24` |
@@ -129,7 +139,9 @@ A random `JWT_SECRET`: `openssl rand -base64 48` (or any password generator, 64 
 key and **cannot update** an installed app; without `GOOGLE_SERVICES_JSON` it has no push notifications.
 
 The desktop builds need no secrets. (Windows will show "Unknown publisher" in SmartScreen —
-click *More info → Run anyway*. A code-signing certificate removes that; it can be added later.)
+click *More info → Run anyway*. A code-signing certificate removes that; it can be added later.
+Macs block the unsigned app on first open — users run `xattr -cr /Applications/PrimeProjects24.app` once;
+an Apple Developer account ($99/year) for signing + notarization removes that.)
 
 `GITHUB_TOKEN` is provided automatically — don't create it.
 
@@ -144,7 +156,7 @@ Watch it under **Actions**. A backend run takes about 10–15 minutes (Rust buil
 After the first deploy:
 
 1. The Super Admin's one-time password is emailed to `SUPER_ADMIN_EMAIL`.
-2. Open the desktop app, enter your `PUBLIC_URL`, sign in, set your password.
+2. Open the desktop app (it already knows the server), sign in, set your password.
 
 ## Day-to-day
 
@@ -170,5 +182,6 @@ After the first deploy:
 | `deploy/swarm-deploy.sh` | Runs on the manager: push to your registry, Firebase secret, node label, deploy, fail on rollback |
 | `deploy/Caddyfile` | Only for the docker-compose setup |
 | `deploy/backup.sh` | Nightly database + files backup |
+| `deploy/setup-nginx-pp2.sh` | One-time: route `https://<domain>/pp2/` to the backend in the existing Nginx |
 | `deploy/docker-compose.yml` | Alternative single-server setup without Swarm |
 | `deploy/github-workflows/*.yml` | The workflows (install with `install-github-workflows.cmd`) |

@@ -1,4 +1,4 @@
-# Desktop (Windows .exe/.msi, Ubuntu .deb/.AppImage) and Android (.apk) builds.
+# Desktop (Windows .exe/.msi, macOS .dmg, Ubuntu .deb/.AppImage) and Android (.apk) builds.
 # Runs on every push to the `deploy` branch that touches the apps, and from the Actions tab.
 # Each run publishes a GitHub Release with fixed file names, so the README's
 # "releases/latest/download/..." links always give the newest build.
@@ -21,6 +21,10 @@ concurrency:
 permissions:
   contents: write                 # to create the release
 
+env:
+  # Server address built into every app, e.g. https://pelaautomation.app/pp2 (repository secret).
+  APP_SERVER_URL: ${{ secrets.APP_SERVER_URL }}
+
 jobs:
   desktop:
     strategy:
@@ -30,9 +34,15 @@ jobs:
           - os: windows-latest
             name: windows
             bundles: nsis,msi
+            args: ""
+          - os: macos-latest
+            name: mac
+            bundles: dmg
+            args: --target universal-apple-darwin   # one .dmg for Apple Silicon and Intel Macs
           - os: ubuntu-22.04      # oldest supported Ubuntu, so the .deb runs on 22.04 and newer
             name: ubuntu
             bundles: deb,appimage
+            args: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -43,7 +53,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
+      - name: Server address
+        shell: bash
+        run: |
+          url="${APP_SERVER_URL%/}"; url="${url%/api}"; url="${url%/}"
+          if [[ ! "$url" =~ ^https?://[^[:space:]\"]+$ ]]; then
+            echo "::error::Set the repository secret APP_SERVER_URL, e.g. https://pelaautomation.app/pp2"; exit 1
+          fi
+          printf '// Written by the GitHub build from the APP_SERVER_URL secret.\nexport const SERVER_URL = "%s";\n' "$url" > desktop/ui/js/config.js
+          cat desktop/ui/js/config.js
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'mac' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop/src-tauri
@@ -53,7 +75,7 @@ jobs:
 
       - name: Build installers
         working-directory: desktop/src-tauri
-        run: npx -y @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }}
+        run: npx -y @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }} ${{ matrix.args }}
 
       - name: Give the files fixed names
         shell: bash
@@ -63,6 +85,8 @@ jobs:
           if [ "${{ matrix.name }}" = windows ]; then
             cp $b/nsis/*.exe out/PrimeProjects24-Setup.exe
             cp $b/msi/*.msi  out/PrimeProjects24-Setup.msi
+          elif [ "${{ matrix.name }}" = mac ]; then
+            cp desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg out/PrimeProjects24-mac.dmg
           else
             cp $b/deb/*.deb             out/PrimeProjects24-linux-amd64.deb
             cp $b/appimage/*.AppImage   out/PrimeProjects24-linux-x86_64.AppImage
@@ -128,10 +152,15 @@ jobs:
 
       - name: Build APKs
         run: |
+          url="${APP_SERVER_URL%/}"; url="${url%/api}"; url="${url%/}"
+          if [[ ! "$url" =~ ^https?://[^[:space:]\"]+$ ]]; then
+            echo "::error::Set the repository secret APP_SERVER_URL, e.g. https://pelaautomation.app/pp2"; exit 1
+          fi
+          echo "Server address: $url"
           mkdir -p ../out
-          flutter build apk --release --build-number ${{ github.run_number }}
+          flutter build apk --release --build-number ${{ github.run_number }} --dart-define=SERVER_URL="$url"
           cp build/app/outputs/flutter-apk/app-release.apk ../out/PrimeProjects24-android.apk
-          flutter build apk --release --build-number ${{ github.run_number }} --target-platform android-arm64
+          flutter build apk --release --build-number ${{ github.run_number }} --dart-define=SERVER_URL="$url" --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk ../out/PrimeProjects24-android-arm64.apk
           ls -la ../out
 
@@ -162,6 +191,7 @@ jobs:
             echo "|---|---|"
             echo "| Windows (installer) | PrimeProjects24-Setup.exe |"
             echo "| Windows (MSI, for IT deployment) | PrimeProjects24-Setup.msi |"
+            echo "| macOS 10.13+ (Apple Silicon and Intel) | PrimeProjects24-mac.dmg |"
             echo "| Ubuntu / Debian | PrimeProjects24-linux-amd64.deb |"
             echo "| Any Linux | PrimeProjects24-linux-x86_64.AppImage |"
             echo "| Android (all phones) | PrimeProjects24-android.apk |"

@@ -123,7 +123,7 @@ def main(server_bin, shots):
             page = browser.new_page(viewport={"width": 1366, "height": 820})
             page.on("console", lambda m: m.type == "error" and errors.append(m.text))
             page.on("pageerror", lambda e: errors.append(str(e)))
-            page.add_init_script(f"localStorage.setItem('pp24.server', 'http://127.0.0.1:{PORT}'); localStorage.setItem('pp24.notify', 'off');")
+            page.add_init_script(f"localStorage.setItem('pp24.devServer', 'http://127.0.0.1:{PORT}'); localStorage.setItem('pp24.notify', 'off');")
             page.goto(f"http://127.0.0.1:{UI_PORT}/index.html")
             try:
                 run_ui(page, shots, ctx_data)
@@ -149,6 +149,7 @@ def run_ui(page, shots, ctx_data):
             page.screenshot(path=f"{shots}/01-login.png")
 
             # self-registration (approval mode, company domain only)
+            assert page.locator("text=Server settings").count() == 0 and page.locator("text=administrator creates").count() == 0
             page.click("button:has-text('Create an account')")
             page.fill("input[autocomplete=name]", "Ruwan Signup")
             page.fill("input[type=email]", "ruwan@gmail.com")
@@ -267,7 +268,7 @@ def run_ui(page, shots, ctx_data):
             # sign in on a phone: QR dialog, phone redeems it, desktop confirms
             page.click("button:has-text('Show QR code')")
             page.wait_for_selector(".modal:has-text('Sign in on your phone')")
-            page.fill(".modal label:has-text('Server address for the phone') input", "http://192.168.1.25:8080")
+            assert page.locator(".modal input").count() == 0   # no server address to type any more
             with page.expect_response(lambda r: r.url.endswith("/api/auth/qr")) as resp:
                 page.click(".modal button:has-text('New code')")
             url = resp.value.json()["url"]

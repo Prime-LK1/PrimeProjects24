@@ -12,6 +12,7 @@ Newest builds of the apps. Each push to the `deploy` branch rebuilds them, so th
 |---|---|
 | 🪟 Windows 10/11 — installer | [PrimeProjects24-Setup.exe](../../releases/latest/download/PrimeProjects24-Setup.exe) |
 | 🪟 Windows — MSI (for IT / group policy) | [PrimeProjects24-Setup.msi](../../releases/latest/download/PrimeProjects24-Setup.msi) |
+| 🍎 macOS (Apple Silicon & Intel) | [PrimeProjects24-mac.dmg](../../releases/latest/download/PrimeProjects24-mac.dmg) |
 | 🐧 Ubuntu 22.04+ / Debian | [PrimeProjects24-linux-amd64.deb](../../releases/latest/download/PrimeProjects24-linux-amd64.deb) |
 | 🐧 Any Linux (portable) | [PrimeProjects24-linux-x86_64.AppImage](../../releases/latest/download/PrimeProjects24-linux-x86_64.AppImage) |
 | 🤖 Android — all phones | [PrimeProjects24-android.apk](../../releases/latest/download/PrimeProjects24-android.apk) |
@@ -19,8 +20,12 @@ Newest builds of the apps. Each push to the `deploy` branch rebuilds them, so th
 
 Android: allow "Install unknown apps" for your browser or file manager the first time.
 Ubuntu: `sudo apt install ./PrimeProjects24-linux-amd64.deb`.
-On first start, enter the server address (e.g. `https://projects.prime.lk`) — or on a phone, tap
-**Scan QR from desktop** and scan the code under *Settings → Sign in on your phone* in the desktop app.
+Mac: open the `.dmg`, drag PrimeProjects24 to Applications. The app isn't signed by Apple yet, so the first time
+macOS says it "can't be opened" or "is damaged": open Terminal and run
+`xattr -cr /Applications/PrimeProjects24.app`, then open the app again (only needed once per install/update).
+The apps already know the server address (built in from the `APP_SERVER_URL` secret), so just sign in or
+tap **Create an account**. On a phone you can also tap **Scan QR from desktop** and scan the code under
+*Settings → Sign in on your phone* in the desktop app.
 
 The repository is private, so these links work for people signed in to GitHub with access to it.
 To hand the apps to others, download the files from the release and share them (or host them on the server).
@@ -31,7 +36,7 @@ To hand the apps to others, download the files from the release and share them (
 |---|---|---|
 | Server (`crates/server`) | Rust · Axum · SQLite · files on server disk | ✅ users, tasks, chats, files, real-time, push, file expiry, reports |
 | Shared types (`crates/shared`) | Rust | ✅ |
-| Desktop app (`desktop/`) | Tauri 2 (Windows, Ubuntu) — see [desktop/README.md](desktop/README.md) | ✅ |
+| Desktop app (`desktop/`) | Tauri 2 (Windows, macOS, Ubuntu) — see [desktop/README.md](desktop/README.md) | ✅ |
 | Mobile app (`mobile/`) | Flutter (Android, iOS-ready) — see [mobile/README.md](mobile/README.md) | ✅ |
 | Deployment | Docker Swarm, GitHub Actions — see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | ✅ |
 

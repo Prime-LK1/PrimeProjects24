@@ -1,7 +1,7 @@
 # PrimeProjects24 — Desktop app (Tauri 2)
 
-Windows and Ubuntu (22.04+) app. The Rust shell (`src-tauri/`) provides the system
-tray, start-with-computer, single instance, native notifications, downloads to the
+Windows, macOS (10.13+, Apple Silicon and Intel) and Ubuntu (22.04+) app. The Rust shell (`src-tauri/`)
+provides the system tray (menu bar on Mac), start-with-computer, single instance, native notifications, downloads to the
 Downloads folder and the unread count. The screens (`ui/`) are plain HTML/CSS/JS —
 no Node build step.
 
@@ -19,6 +19,9 @@ Needs Rust and Node.js 18+.
 
 - **Windows:** WebView2 is built into Windows 10/11. Install
   [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) ("Desktop development with C++").
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`). Universal build:
+  `rustup target add aarch64-apple-darwin x86_64-apple-darwin` then
+  `npx @tauri-apps/cli@2 build --bundles dmg --target universal-apple-darwin`.
 - **Ubuntu:** `sudo apt install libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev build-essential`
 
 ```sh
@@ -27,13 +30,13 @@ npx @tauri-apps/cli@2 dev      # run with live reload of ui/
 npx @tauri-apps/cli@2 build    # installers in target/release/bundle/
 ```
 
-Windows installers must be built on Windows, Ubuntu packages on Linux (that's why
-GitHub Actions is the simplest route).
+Windows installers must be built on Windows, Mac apps on a Mac, Ubuntu packages on Linux (that's why
+GitHub Actions is the simplest route — it builds all of them).
 
 ## Using it
 
-- First start: open **Server settings** on the sign-in screen and enter the server
-  address (e.g. `https://projects.prime.lk`, or `http://localhost:8080` while testing).
+- The server address is built in: `ui/js/config.js` (`http://localhost:8080` for development).
+  The GitHub build writes the `APP_SERVER_URL` secret into it; `build-desktop-installer.cmd` asks for it.
 - Closing the window keeps the app in the **system tray** so notifications keep
   arriving. Quit from the tray menu.
 - **Settings → Start PrimeProjects24 when the computer starts** runs it hidden in the tray at login.

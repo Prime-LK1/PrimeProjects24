@@ -47,7 +47,7 @@ def main(server_bin, shots):
         requests.post(ui_smoke.API + "/auth/register/verify", json={"email": "ruwan.s@prime.lk", "code": code, "password": "RuwanPass2026"}, timeout=10)
 
         shutil.rmtree(os.path.expanduser("~/.local/share/lk.pela.prime_mobile"), ignore_errors=True)  # fresh app data
-        defines = [f"--dart-define=SERVER=http://127.0.0.1:{port}", f"--dart-define=SHOTS={os.path.abspath(shots)}",
+        defines = [f"--dart-define=SERVER=http://127.0.0.1:{port}", f"--dart-define=SERVER_URL=http://127.0.0.1:{port}", f"--dart-define=SHOTS={os.path.abspath(shots)}",
                    f"--dart-define=KAS_TOKEN={seed['kas_token']}", f"--dart-define=DM_ID={seed['kasun_dm']}"]
         cmd = ["flutter", "test", "integration_test/app_test.dart", "-d", "linux", *defines]
         if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):

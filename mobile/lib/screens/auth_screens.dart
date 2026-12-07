@@ -20,23 +20,28 @@ class AuthScreen extends StatefulWidget {
 
 class _AuthScreenState extends State<AuthScreen> {
   _Mode mode = _Mode.login;
-  final email = TextEditingController(), password = TextEditingController(), server = TextEditingController();
+  final email = TextEditingController(), password = TextEditingController();
   final name = TextEditingController(), code = TextEditingController(), pw1 = TextEditingController(), pw2 = TextEditingController();
   String? error, info;
-  bool busy = false, showServer = false;
+  bool busy = false, signupLoaded = false;
   Map<String, dynamic>? signup; // server's sign-up settings
 
   @override
   void initState() {
     super.initState();
-    server.text = api.server;
     SharedPreferences.getInstance().then((p) => email.text = p.getString('pp24.lastEmail') ?? '');
     _loadSignup();
   }
 
   Future<void> _loadSignup() async {
-    final cfg = await api.publicConfig(server.text);
-    if (mounted) setState(() => signup = cfg);
+    setState(() => signupLoaded = false);
+    final cfg = await api.publicConfig();
+    if (mounted) {
+      setState(() {
+        signup = cfg;
+        signupLoaded = true;
+      });
+    }
   }
 
   void _go(_Mode m, {String? info}) => setState(() {
@@ -64,7 +69,6 @@ class _AuthScreenState extends State<AuthScreen> {
 
   Future<void> _login() => _run(() async {
     if (email.text.trim().isEmpty || password.text.isEmpty) throw 'Enter your email and password.';
-    await api.setServer(server.text.isEmpty ? api.server : server.text);
     (await SharedPreferences.getInstance()).setString('pp24.lastEmail', email.text.trim());
     final t = await api.req('POST', '/auth/login', body: {'email': email.text.trim(), 'password': password.text}, retry: false);
     final user = await api.saveTokens(Map<String, dynamic>.from(t));
@@ -73,7 +77,6 @@ class _AuthScreenState extends State<AuthScreen> {
 
   Future<void> _forgot() => _run(() async {
     if (email.text.trim().isEmpty) throw 'Enter your email.';
-    await api.setServer(server.text);
     await api.post('/auth/forgot-password', {'email': email.text.trim()});
     _go(_Mode.reset, info: 'If ${email.text.trim()} has an account, we\'ve emailed a 6-digit code. It expires in 15 minutes.');
   });
@@ -87,7 +90,6 @@ class _AuthScreenState extends State<AuthScreen> {
 
   Future<void> _register() => _run(() async {
     if (name.text.trim().isEmpty || email.text.trim().isEmpty) throw 'Enter your name and email.';
-    await api.setServer(server.text);
     final r = await api.post('/auth/register', {'email': email.text.trim(), 'full_name': name.text.trim()});
     _go(_Mode.verify, info: r['message']);
   });
@@ -134,15 +136,11 @@ class _AuthScreenState extends State<AuthScreen> {
   Widget build(BuildContext context) {
     final domains = (signup?['allowed_email_domains'] as List?)?.cast<String>() ?? [];
     final signupOn = signup != null && signup!['signup_mode'] != 'off';
-    final serverBox = Column(
-      children: [if (showServer) _field('Server address', server, type: TextInputType.url, hint: 'https://projects.prime.lk')],
-    );
     final List<Widget> body = switch (mode) {
       _Mode.login => [
         const _Title('Sign in to PrimeProjects24'),
         _field('Email', email, type: TextInputType.emailAddress, autofill: [AutofillHints.email]),
         _field('Password', password, obscure: true, autofill: [AutofillHints.password]),
-        serverBox,
         _button('Sign in', _login),
         if (Platform.isAndroid || Platform.isIOS) ...[
           const SizedBox(height: 10),
@@ -155,25 +153,26 @@ class _AuthScreenState extends State<AuthScreen> {
             ),
           ),
         ],
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            _link('Forgot password?', () => _go(_Mode.forgot)),
-            _link(showServer ? 'Hide server' : 'Server settings', () => setState(() => showServer = !showServer)),
-          ],
-        ),
+        Center(child: _link('Forgot password?', () => _go(_Mode.forgot))),
         if (signupOn)
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [const Text('New here?'), _link('Create an account', () => _go(_Mode.register))],
           )
-        else
-          const _Hint('New here? Your administrator creates your account and emails you a one-time password.'),
+        else if (signupLoaded && signup == null)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Flexible(child: Text("Can't reach the server right now.")),
+              _link('Try again', _loadSignup),
+            ],
+          )
+        else if (signupLoaded)
+          const _Hint('New here? Ask an administrator to create your account.'),
       ],
       _Mode.forgot => [
         const _Title('Reset your password'),
         _field('Email', email, type: TextInputType.emailAddress),
-        serverBox,
         _button('Email me a code', _forgot),
         _link('Back to sign in', () => _go(_Mode.login)),
       ],

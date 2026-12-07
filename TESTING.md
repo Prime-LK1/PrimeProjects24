@@ -89,17 +89,18 @@ Things to try:
 ## 6. Optional: test from other PCs on your network
 
 The server listens on the whole network. Find your PC's IP address (`ipconfig`, look for
-*IPv4 Address*, e.g. `192.168.1.25`). On another PC with the desktop app or browser, click
-**Server settings** on the sign-in screen and enter `http://192.168.1.25:8080`.
+*IPv4 Address*, e.g. `192.168.1.25`). The apps have the server address built in, so for another PC
+build the desktop app with `build-desktop-installer.cmd` and enter `http://192.168.1.25:8080` when it asks.
 Windows Firewall must allow the server on Private networks.
 
 ## 7. The mobile app
 
 1. Install `dist\PrimeProjects24-android.apk` on an Android phone (copy it over, open it, allow installing).
-2. The phone must be on the same Wi-Fi as this PC and reach the server at the PC's IP address (step 6),
-   e.g. `http://192.168.1.25:8080`. Windows Firewall must allow the server on Private networks.
-3. Desktop app → **Settings → Sign in on your phone** → enter that address → on the phone tap
-   **Scan QR from desktop** and point it at the code. (Or type email/password with *Server settings*.)
+2. The phone must be on the same Wi-Fi as this PC and reach the server at the PC's IP address (step 6).
+   Build the APK with `build-mobile-apk.cmd` and enter that address (e.g. `http://192.168.1.25:8080`)
+   when it asks. Windows Firewall must allow the server on Private networks.
+3. Desktop app → **Settings → Sign in on your phone** → on the phone tap **Scan QR from desktop**
+   and point it at the code. (Or sign in with email and password.)
 4. Background notifications on the phone need Firebase — see `mobile/README.md`.
 
 ## All the scripts
@@ -124,7 +125,7 @@ Windows Firewall must allow the server on Private networks.
 | `could not read .env …` | Each setting must be one line of the form `NAME=value`. Spaces in values are fine; quotes are optional |
 | `JWT_SECRET must be at least 32 characters` | Make it longer in `.env` |
 | `linker 'link.exe' not found` | Install the C++ Build Tools (step 1) and reopen the window |
-| `cannot listen on 0.0.0.0:8080` | Something else uses port 8080. Change `BIND_ADDR=0.0.0.0:8081` in `.env` and use `http://localhost:8081` in the app's Server settings |
+| `cannot listen on 0.0.0.0:8080` | Something else uses port 8080. Change `BIND_ADDR=0.0.0.0:8081` in `.env` and `SERVER_URL` in `desktop/ui/js/config.js` to `http://localhost:8081` |
 | No email arrives | Check spam. Make sure `SMTP_*` lines in `.env` are right, or use `run-server-devmail.cmd` |
-| Sign-in says "Cannot reach the server" | The server window isn't running, or the address in Server settings is wrong |
+| Sign-in says "Cannot reach the server" | The server window isn't running, or the app was built with a different server address |
 | Want to start over | Stop the server, run `reset-test-data.cmd`, start the server again |
