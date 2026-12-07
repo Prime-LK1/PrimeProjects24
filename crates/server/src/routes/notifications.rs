@@ -9,7 +9,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use prime_shared::NotificationDto;
+use prime_shared::{NotificationDto, RegisterDeviceRequest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -19,6 +19,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/notifications/unread-count", get(unread_count))
         .route("/api/notifications/read-all", post(read_all))
         .route("/api/notifications/{id}/read", post(read_one))
+        .route(
+            "/api/devices",
+            post(register_device).delete(unregister_device),
+        )
 }
 
 #[derive(Deserialize)]
@@ -100,6 +104,48 @@ async fn read_all(
 ) -> AppResult<Json<Value>> {
     sqlx::query("UPDATE notifications SET read_at = ? WHERE user_id = ? AND read_at IS NULL")
         .bind(db::now_ms())
+        .bind(&me.id)
+        .execute(&st.db)
+        .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Mobile apps register their Firebase push token after sign-in.
+async fn register_device(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(req): Json<RegisterDeviceRequest>,
+) -> AppResult<Json<Value>> {
+    if req.platform != "android" && req.platform != "ios" {
+        return Err(AppError::bad("platform must be 'android' or 'ios'"));
+    }
+    let token = req.token.trim();
+    if token.is_empty() || token.len() > 4096 {
+        return Err(AppError::bad("Invalid device token"));
+    }
+    // A token belongs to one device; if someone else signs in on it, it moves to them.
+    sqlx::query(
+        "INSERT INTO device_push_tokens (id, user_id, platform, token, created_at) VALUES (?,?,?,?,?)
+         ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform, created_at = excluded.created_at",
+    )
+    .bind(db::new_id())
+    .bind(&me.id)
+    .bind(&req.platform)
+    .bind(token)
+    .bind(db::now_ms())
+    .execute(&st.db)
+    .await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Called on sign-out so the phone stops receiving this user's notifications.
+async fn unregister_device(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Json(req): Json<RegisterDeviceRequest>,
+) -> AppResult<Json<Value>> {
+    sqlx::query("DELETE FROM device_push_tokens WHERE token = ? AND user_id = ?")
+        .bind(req.token.trim())
         .bind(&me.id)
         .execute(&st.db)
         .await?;

@@ -3,9 +3,13 @@
 mod auth;
 mod config;
 mod db;
+mod envfile;
 mod error;
+mod hub;
+mod limiter;
 mod mailer;
 mod notify;
+mod push;
 mod routes;
 mod scheduler;
 mod state;
@@ -19,12 +23,8 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // A missing .env is fine (settings may come from the environment); a broken one is not.
-    match dotenvy::dotenv() {
-        Ok(_) => {}
-        Err(e) if e.not_found() => {}
-        Err(e) => anyhow::bail!("could not read .env: {e}. Values containing spaces must be in double quotes."),
-    }
+    // Settings may also come from real environment variables (e.g. Docker); those win.
+    envfile::load(std::path::Path::new(".env")).context("could not read .env")?;
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -33,15 +33,35 @@ async fn main() -> Result<()> {
         .init();
 
     let config = config::Config::from_env()?;
+    routes::tasks::UTC_OFFSET_MIN.store(
+        config.utc_offset_minutes,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .context("cannot create DATA_DIR")?;
     let db = db::connect(&config.database_url).await?;
     let mailer = mailer::Mailer::new(&config)?;
+    let push = match &config.fcm_service_account_file {
+        Some(path) => {
+            let p = push::Push::from_file(path)?;
+            tracing::info!("mobile push notifications enabled (Firebase)");
+            Some(Arc::new(p))
+        }
+        None => {
+            tracing::info!(
+                "FCM_SERVICE_ACCOUNT_FILE not set: mobile push notifications are off (in-app only)"
+            );
+            None
+        }
+    };
     let state = AppState {
         db,
         config: Arc::new(config),
         mailer: Arc::new(mailer),
+        hub: Arc::new(hub::Hub::default()),
+        push,
+        limiter: Arc::new(limiter::Limiter::default()),
     };
 
     bootstrap(&state).await?;
@@ -58,7 +78,7 @@ async fn main() -> Result<()> {
         "PrimeProjects24 server listening on {}",
         state.config.bind_addr
     );
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
@@ -87,7 +107,13 @@ async fn bootstrap(st: &AppState) -> Result<()> {
                 let created = routes::users::create_user_internal(
                     st,
                     None,
-                    CreateUserRequest { email: email.clone(), full_name: st.config.super_admin_name.clone(), role: Role::SuperAdmin },
+                    CreateUserRequest {
+                        email: email.clone(),
+                        full_name: st.config.super_admin_name.clone(),
+                        role: Role::SuperAdmin,
+                        can_create_tasks: None,
+                        can_delete_tasks: None,
+                    },
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("could not create super admin: {e}"))?;

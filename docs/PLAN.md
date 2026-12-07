@@ -35,11 +35,13 @@ Internal project-management tool for Prime (not a commercial product).
 | 0 | Workspace, server skeleton, schema, config, Docker | ✅ done |
 | 1 | Users & roles, emailed one-time passwords, forced change, forgot/admin reset | ✅ done |
 | 2 | Tasks, assignees, viewers, status workflow, overdue scheduler + mandatory reason, history, notifications list | ✅ done |
-| 3 | Chats (main, group, direct, task), WebSocket real-time, file upload/download ≤ 100 MB, live notifications | next |
-| 4 | Desktop app (Tauri 2): all screens, tray, autostart, native notifications | |
-| 5 | Mobile app (Flutter) + FCM push notifications | |
-| 6 | > 20 MB file expiry (warning at day 23, delete at day 30), role-based task reports + CSV/Excel/PDF export | |
-| 7 | Hardening, backups, deploy to Prime server, user guide | |
+| 3 | Chats (main, group, direct, task), WebSocket real-time, file upload/download ≤ 100 MB, live notifications | ✅ done |
+| 4 | Desktop app (Tauri 2): all screens, tray, autostart, native notifications, maroon light/dark theme | ✅ done |
+| 4b | Self-registration with email code + admin approval; per-user task create/delete permissions; read receipts (seen ticks, seen by whom & when) | ✅ done |
+| 5 | Mobile app (Flutter) with all desktop features + FCM push; QR sign-in from desktop; sessions kept on both apps | ✅ done |
+| 6 | > 20 MB file expiry (warning at day 23, delete at day 30), role-based task reports + CSV/Excel/PDF export, sign-in rate limits, Android release key | ✅ done |
+| 7 | Docker Swarm deploy + app builds from the `deploy` branch (GitHub Actions), backups — see DEPLOYMENT.md | ✅ done |
+| 8 (next) | Go live on the Prime server, real Firebase push check, user guide | |
 
 ## Notifications (target)
 
@@ -47,14 +49,14 @@ Sent for: new message in any chat you're in; task assigned to you; added as view
 any status change on a task you're assigned to or viewing; file-expiry warnings.
 Desktop: WebSocket + native OS notification. Mobile: Firebase Cloud Messaging.
 
-## Large-file expiry (Phase 6)
+## Large-file expiry
 
 Files > 20 MB in tasks or chats get `expires_at = upload + 30 days`. On day 23 the uploader
 and chat members get a warning (in-app, push and email). On day 30 the file is deleted
 from disk; the message shows "File expired" with name and size.
 
-## Reports (Phase 6)
+## Reports
 
-Filters: date range, user, role, status, creator, overdue only. Output: completion rate,
+Filters: deadline date range, assignee, creator, status, overdue only. Output: completion rate,
 on-time vs overdue, overdue reasons, average completion time, per-user breakdown.
-Admins: all tasks. Managers: tasks they created / their team. Members: own tasks.
+Who can run them: `REPORT_MIN_ROLE` and above (default Manager). Admins: all tasks. Others: tasks they created, are assigned to or follow.

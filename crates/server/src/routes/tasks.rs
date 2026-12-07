@@ -6,11 +6,12 @@ use crate::{
     db,
     error::{AppError, AppResult},
     notify::{notify_users, Notification},
+    routes::{chat, files},
     state::AppState,
 };
 use axum::{
     extract::{Path, Query, State},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use prime_shared::*;
@@ -29,6 +30,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tasks/{id}/assignees", put(set_assignees))
         .route("/api/tasks/{id}/watchers", put(set_watchers))
         .route("/api/tasks/{id}/status", post(change_status))
+        .route("/api/tasks/{id}/attachments", post(attach_files))
+        .route(
+            "/api/tasks/{id}/attachments/{attachment_id}",
+            delete(remove_attachment),
+        )
 }
 
 // ---------------------------------------------------------------- loading & access
@@ -87,6 +93,8 @@ struct Access {
     can_view: bool,
     can_edit: bool,
     can_change_status: bool,
+    /// Admins delete any task; others only tasks they created, if an admin gave them the right.
+    can_delete: bool,
 }
 
 impl Access {
@@ -111,6 +119,7 @@ async fn access(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<Access
         can_view: admin || is_creator || is_assignee || is_watcher,
         can_edit: admin || is_creator,
         can_change_status: admin || is_creator || is_assignee,
+        can_delete: admin || (is_creator && me.can_delete_tasks),
         task,
         assignees,
         watchers,
@@ -122,7 +131,7 @@ async fn access(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<Access
     Ok(a)
 }
 
-async fn user_refs(db: &SqlitePool, ids: &[String]) -> AppResult<Vec<UserRef>> {
+pub(crate) async fn user_refs(db: &SqlitePool, ids: &[String]) -> AppResult<Vec<UserRef>> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
@@ -136,6 +145,15 @@ async fn user_refs(db: &SqlitePool, ids: &[String]) -> AppResult<Vec<UserRef>> {
         .into_iter()
         .map(|(id, full_name)| UserRef { id, full_name })
         .collect())
+}
+
+/// True if `me` may see the task (creator, assignee, visibility user or admin).
+pub async fn can_view_task(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<bool> {
+    match access(st, me, task_id).await {
+        Ok(_) => Ok(true),
+        Err(AppError::NotFound(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 async fn user_ref(db: &SqlitePool, id: &str) -> AppResult<UserRef> {
@@ -199,6 +217,7 @@ async fn build_detail(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<
         },
         overdue_reason: t.overdue_reason.clone(),
         conversation_id: t.conversation_id.clone(),
+        attachments: files::for_task(&st.db, task_id).await?,
         history: hist
             .into_iter()
             .map(|h| StatusChange {
@@ -212,6 +231,7 @@ async fn build_detail(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<
             .collect(),
         can_edit: a.can_edit,
         can_change_status: a.can_change_status,
+        can_delete: a.can_delete,
     })
 }
 
@@ -235,7 +255,11 @@ fn clean_description(d: &str) -> AppResult<String> {
 }
 
 /// Removes duplicates and checks every id is an active user.
-async fn validate_users(db: &SqlitePool, ids: &[String], what: &str) -> AppResult<Vec<String>> {
+pub(crate) async fn validate_users(
+    db: &SqlitePool,
+    ids: &[String],
+    what: &str,
+) -> AppResult<Vec<String>> {
     let unique: Vec<String> = ids
         .iter()
         .cloned()
@@ -263,14 +287,30 @@ async fn system_message(
     conn: &mut SqliteConnection,
     conversation_id: &str,
     body: &str,
-) -> AppResult<()> {
-    sqlx::query("INSERT INTO messages (id, conversation_id, sender_id, kind, body, created_at) VALUES (?,?,NULL,'system',?,?)")
-        .bind(db::new_id())
-        .bind(conversation_id)
-        .bind(body)
-        .bind(db::now_ms())
-        .execute(conn)
-        .await?;
+) -> AppResult<String> {
+    chat::insert_system_message(conn, conversation_id, body).await
+}
+
+/// After a commit: push the new task-chat messages and a "task changed" event to everyone involved.
+async fn publish(st: &AppState, task_id: &str, message_ids: &[String]) -> AppResult<()> {
+    chat::broadcast_new(st, message_ids).await?;
+    let people: Vec<String> = sqlx::query_as::<_, (String,)>(
+        "SELECT created_by FROM tasks WHERE id = ?1
+         UNION SELECT user_id FROM task_assignees WHERE task_id = ?1
+         UNION SELECT user_id FROM task_watchers WHERE task_id = ?1",
+    )
+    .bind(task_id)
+    .fetch_all(&st.db)
+    .await?
+    .into_iter()
+    .map(|r| r.0)
+    .collect();
+    st.hub.send_to_users(
+        &people,
+        &ServerEvent::TaskUpdated {
+            task_id: task_id.to_string(),
+        },
+    );
     Ok(())
 }
 
@@ -330,21 +370,34 @@ fn task_data(task_id: &str) -> BTreeMap<String, String> {
     BTreeMap::from([("task_id".to_string(), task_id.to_string())])
 }
 
-fn fmt_deadline(ms: i64) -> String {
-    // Apps show local time; emails/notifications use an unambiguous UTC form.
-    let secs = ms / 1000;
+/// Offset (minutes) for times written into messages; set from UTC_OFFSET at startup.
+pub static UTC_OFFSET_MIN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(330);
+
+pub(crate) fn fmt_deadline(ms: i64) -> String {
+    let off = UTC_OFFSET_MIN.load(std::sync::atomic::Ordering::Relaxed);
+    let secs = ms / 1000 + off * 60;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
+    let label = if off == 0 {
+        "UTC".to_string()
+    } else {
+        format!(
+            "UTC{}{:02}:{:02}",
+            if off < 0 { "-" } else { "+" },
+            off.abs() / 60,
+            off.abs() % 60
+        )
+    };
     format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} {label}",
         rem / 3600,
         (rem % 3600) / 60
     )
 }
 
 /// Howard Hinnant's days-to-civil algorithm (avoids a date-library dependency).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -364,8 +417,10 @@ async fn create_task(
     CurrentUser(me): CurrentUser,
     Json(req): Json<CreateTaskRequest>,
 ) -> AppResult<Json<TaskDetail>> {
-    if me.role == Role::Member && !st.config.members_can_create_tasks {
-        return Err(AppError::forbidden("Your role cannot create tasks"));
+    if !me.can_create_tasks {
+        return Err(AppError::forbidden(
+            "You don't have permission to create tasks. Ask an administrator.",
+        ));
     }
     let title = clean_title(&req.title)?;
     let description = clean_description(&req.description)?;
@@ -385,6 +440,7 @@ async fn create_task(
 
     let task_id = db::new_id();
     let conv_id = db::new_id();
+    let mut msgs: Vec<String> = Vec::new();
     let mut tx = st.db.begin().await?;
     sqlx::query("INSERT INTO conversations (id, kind, name, created_by, created_at) VALUES (?, 'task', ?, ?, ?)")
         .bind(&conv_id).bind(&title).bind(&me.id).bind(now)
@@ -423,20 +479,23 @@ async fn create_task(
         None,
     )
     .await?;
-    system_message(
-        &mut tx,
-        &conv_id,
-        &format!(
-            "{} created this task (deadline {})",
-            me.full_name,
-            fmt_deadline(req.deadline)
-        ),
-    )
-    .await?;
+    msgs.push(
+        system_message(
+            &mut tx,
+            &conv_id,
+            &format!(
+                "{} created this task (deadline {})",
+                me.full_name,
+                fmt_deadline(req.deadline)
+            ),
+        )
+        .await?,
+    );
     tx.commit().await?;
+    publish(&st, &task_id, &msgs).await?;
 
     notify_users(
-        &st.db,
+        &st,
         assignees.clone(),
         Some(&me.id),
         &Notification {
@@ -452,7 +511,7 @@ async fn create_task(
     )
     .await?;
     notify_users(
-        &st.db,
+        &st,
         watchers,
         Some(&me.id),
         &Notification {
@@ -624,6 +683,7 @@ async fn update_task(
         return Err(AppError::bad("New deadline must be in the future"));
     }
 
+    let mut msgs: Vec<String> = Vec::new();
     let mut tx = st.db.begin().await?;
     sqlx::query("UPDATE tasks SET title = ?, description = ?, priority = ?, deadline = ?, updated_at = ? WHERE id = ?")
         .bind(&title).bind(&description).bind(&priority).bind(deadline).bind(now).bind(&id)
@@ -637,16 +697,18 @@ async fn update_task(
     }
     let mut reverted_to = None;
     if deadline_changed {
-        system_message(
-            &mut tx,
-            &t.conversation_id,
-            &format!(
-                "{} changed the deadline to {}",
-                me.full_name,
-                fmt_deadline(deadline)
-            ),
-        )
-        .await?;
+        msgs.push(
+            system_message(
+                &mut tx,
+                &t.conversation_id,
+                &format!(
+                    "{} changed the deadline to {}",
+                    me.full_name,
+                    fmt_deadline(deadline)
+                ),
+            )
+            .await?,
+        );
         // Extending the deadline of an overdue task takes it out of Overdue.
         if t.status() == TaskStatus::Overdue {
             let (was_started,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM task_status_history WHERE task_id = ? AND to_status = 'ongoing'")
@@ -670,19 +732,22 @@ async fn update_task(
                 Some("Deadline extended"),
             )
             .await?;
-            system_message(
-                &mut tx,
-                &t.conversation_id,
-                &format!(
-                    "Status changed: Overdue → {} (deadline extended)",
-                    back.label()
-                ),
-            )
-            .await?;
+            msgs.push(
+                system_message(
+                    &mut tx,
+                    &t.conversation_id,
+                    &format!(
+                        "Status changed: Overdue → {} (deadline extended)",
+                        back.label()
+                    ),
+                )
+                .await?,
+            );
             reverted_to = Some(back);
         }
     }
     tx.commit().await?;
+    publish(&st, &id, &msgs).await?;
 
     if deadline_changed {
         let body = match reverted_to {
@@ -699,7 +764,7 @@ async fn update_task(
             ),
         };
         notify_users(
-            &st.db,
+            &st,
             a.everyone(),
             Some(&me.id),
             &Notification {
@@ -776,6 +841,7 @@ async fn set_people(
     };
 
     let now = db::now_ms();
+    let mut msgs: Vec<String> = Vec::new();
     let mut tx = st.db.begin().await?;
     sqlx::query(&format!(
         "DELETE FROM {table} WHERE task_id = ? AND user_id NOT IN (SELECT value FROM json_each(?))"
@@ -816,14 +882,17 @@ async fn set_people(
         } else {
             "added as viewer(s)"
         };
-        system_message(
-            &mut tx,
-            &a.task.conversation_id,
-            &format!("{} {label}: {}", me.full_name, names.join(", ")),
-        )
-        .await?;
+        msgs.push(
+            system_message(
+                &mut tx,
+                &a.task.conversation_id,
+                &format!("{} {label}: {}", me.full_name, names.join(", ")),
+            )
+            .await?,
+        );
     }
     tx.commit().await?;
+    publish(st, id, &msgs).await?;
 
     let n = if assignees {
         Notification {
@@ -844,7 +913,7 @@ async fn set_people(
             data: task_data(id),
         }
     };
-    notify_users(&st.db, added, Some(&me.id), &n).await?;
+    notify_users(&st, added, Some(&me.id), &n).await?;
     Ok(Json(build_detail(st, me, id).await?))
 }
 
@@ -920,6 +989,7 @@ async fn change_status(
         TaskStatus::Overdue => unreachable!(),
     }
 
+    let mut msgs: Vec<String> = Vec::new();
     let mut tx = st.db.begin().await?;
     if target == TaskStatus::Completed {
         let overdue_reason = if current == TaskStatus::Overdue || deadline_passed {
@@ -953,11 +1023,12 @@ async fn change_status(
     if let Some(r) = &reason {
         msg.push_str(&format!("\nReason: {r}"));
     }
-    system_message(&mut tx, &t.conversation_id, &msg).await?;
+    msgs.push(system_message(&mut tx, &t.conversation_id, &msg).await?);
     tx.commit().await?;
+    publish(&st, &id, &msgs).await?;
 
     notify_users(
-        &st.db,
+        &st,
         a.everyone(),
         Some(&me.id),
         &Notification {
@@ -991,10 +1062,12 @@ async fn delete_task(
     Path(id): Path<String>,
 ) -> AppResult<Json<Value>> {
     let a = access(&st, &me, &id).await?;
-    if !a.can_edit {
-        return Err(AppError::forbidden(
-            "Only the task creator or an administrator can delete this task",
-        ));
+    if !a.can_delete {
+        return Err(AppError::forbidden(if a.can_edit {
+            "You don't have permission to delete tasks. Ask an administrator."
+        } else {
+            "Only the task creator or an administrator can delete this task"
+        }));
     }
     sqlx::query("UPDATE tasks SET deleted_at = ?, updated_at = ? WHERE id = ?")
         .bind(db::now_ms())
@@ -1013,6 +1086,74 @@ async fn delete_task(
     Ok(Json(json!({ "ok": true })))
 }
 
+// ---------------------------------------------------------------- attachments
+
+/// Attaches uploaded files to the task. They are posted in the task chat as well.
+async fn attach_files(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<AttachFilesRequest>,
+) -> AppResult<Json<TaskDetail>> {
+    let a = access(&st, &me, &id).await?;
+    if !(a.can_change_status || a.can_edit) {
+        return Err(AppError::forbidden(
+            "Only assignees, the creator or an administrator can attach files to the task",
+        ));
+    }
+    if req.attachment_ids.is_empty() {
+        return Err(AppError::bad("No files given"));
+    }
+    chat::create_user_message(
+        &st,
+        &me,
+        &a.task.conversation_id,
+        "",
+        &req.attachment_ids,
+        Some(&id),
+    )
+    .await?;
+    sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
+        .bind(db::now_ms())
+        .bind(&id)
+        .execute(&st.db)
+        .await?;
+    publish(&st, &id, &[]).await?;
+    Ok(Json(build_detail(&st, &me, &id).await?))
+}
+
+/// The uploader, the creator or an administrator can remove a task file (deleted from the server).
+async fn remove_attachment(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path((id, attachment_id)): Path<(String, String)>,
+) -> AppResult<Json<TaskDetail>> {
+    let a = access(&st, &me, &id).await?;
+    let att = files::find_attachment(&st.db, &attachment_id).await?;
+    if att.task_id.as_deref() != Some(id.as_str()) {
+        return Err(AppError::NotFound("File"));
+    }
+    if !(a.can_edit || att.uploader_id == me.id) {
+        return Err(AppError::forbidden(
+            "Only the uploader, the creator or an administrator can remove this file",
+        ));
+    }
+    files::remove_file(&st, &att).await?;
+    let mut tx = st.db.begin().await?;
+    let msg = system_message(
+        &mut tx,
+        &a.task.conversation_id,
+        &format!(
+            "{} removed the file \"{}\"",
+            me.full_name, att.original_name
+        ),
+    )
+    .await?;
+    tx.commit().await?;
+    publish(&st, &id, &[msg]).await?;
+    Ok(Json(build_detail(&st, &me, &id).await?))
+}
+
 // ---------------------------------------------------------------- scheduler job
 
 /// Marks every Pending/Ongoing task whose deadline has passed as Overdue,
@@ -1027,6 +1168,7 @@ pub async fn mark_overdue_tasks(st: &AppState) -> anyhow::Result<usize> {
     .await?;
 
     for t in &due {
+        let mut msgs: Vec<String> = Vec::new();
         let mut tx = st.db.begin().await?;
         // Guard against a concurrent status change between the SELECT and now.
         let res = sqlx::query("UPDATE tasks SET status = 'overdue', updated_at = ? WHERE id = ? AND status IN ('pending','ongoing')")
@@ -1044,17 +1186,22 @@ pub async fn mark_overdue_tasks(st: &AppState) -> anyhow::Result<usize> {
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        system_message(
-            &mut tx,
-            &t.conversation_id,
-            &format!(
-                "Deadline passed — status changed: {} → Overdue",
-                t.status().label()
-            ),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        msgs.push(
+            system_message(
+                &mut tx,
+                &t.conversation_id,
+                &format!(
+                    "Deadline passed — status changed: {} → Overdue",
+                    t.status().label()
+                ),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?,
+        );
         tx.commit().await?;
+        publish(st, &t.id, &msgs)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let mut people = vec![t.created_by.clone()];
         people.extend(
@@ -1068,7 +1215,7 @@ pub async fn mark_overdue_tasks(st: &AppState) -> anyhow::Result<usize> {
                 .map_err(|e| anyhow::anyhow!("{e}"))?,
         );
         notify_users(
-            &st.db,
+            &st,
             people,
             None,
             &Notification {
@@ -1091,7 +1238,12 @@ mod tests {
     use super::*;
     #[test]
     fn deadline_format() {
+        UTC_OFFSET_MIN.store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(fmt_deadline(0), "1970-01-01 00:00 UTC");
-        assert_eq!(fmt_deadline(1_796_256_000_000), "2026-12-03 00:00 UTC");
+        UTC_OFFSET_MIN.store(330, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            fmt_deadline(1_796_256_000_000),
+            "2026-12-03 05:30 UTC+05:30"
+        );
     }
 }

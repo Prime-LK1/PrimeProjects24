@@ -137,6 +137,69 @@ impl Mailer {
         self.send(email, name, "PrimeProjects24 password reset code", &body)
             .await
     }
+
+    pub async fn send_signup_code(&self, email: &str, name: &str, code: &str) -> Result<()> {
+        let body = format!(
+            "Hello {name},\n\n\
+             Your PrimeProjects24 sign-up code is:\n\n    {code}\n\n\
+             Enter it in the app to confirm your email and choose your password.\n\
+             The code expires in 30 minutes. If you didn't try to sign up, ignore this email.\n\n— PrimeProjects24"
+        );
+        self.send(email, name, "Your PrimeProjects24 sign-up code", &body)
+            .await
+    }
+
+    pub async fn send_signup_exists(&self, email: &str, name: &str) -> Result<()> {
+        let body = format!(
+            "Hello {name},\n\n\
+             Someone tried to create a PrimeProjects24 account with this email, but you already have one.\n\
+             If you forgot your password, use 'Forgot password?' on the sign-in screen.\n\n— PrimeProjects24"
+        );
+        self.send(
+            email,
+            name,
+            "You already have a PrimeProjects24 account",
+            &body,
+        )
+        .await
+    }
+
+    pub async fn send_signup_approved(&self, email: &str, name: &str) -> Result<()> {
+        let body = format!(
+            "Hello {name},\n\n\
+             Good news — an administrator approved your PrimeProjects24 account.\n\
+             You can now sign in with your email and the password you chose.\n\n\
+             Server: {}\n\n— PrimeProjects24",
+            self.public_url
+        );
+        self.send(
+            email,
+            name,
+            "Your PrimeProjects24 account is approved",
+            &body,
+        )
+        .await
+    }
+
+    pub async fn send_signup_rejected(&self, email: &str, name: &str) -> Result<()> {
+        let body = format!(
+            "Hello {name},\n\n\
+             Your request for a PrimeProjects24 account was not approved.\n\
+             If you think this is a mistake, please contact your administrator.\n\n— PrimeProjects24"
+        );
+        self.send(email, name, "Your PrimeProjects24 sign-up", &body)
+            .await
+    }
+
+    pub async fn send_file_expiry_warning(&self, email: &str, name: &str, file_name: &str, size: &str, when: &str) -> Result<()> {
+        let body = format!(
+            "Hello {name},\n\n\
+             Your file \"{file_name}\" ({size}) is larger than 20 MB, so it will be deleted from\n\
+             PrimeProjects24 on {when}.\n\n\
+             If you still need it, open the chat or task and download it before then.\n\n— PrimeProjects24"
+        );
+        self.send(email, name, &format!("\"{file_name}\" will be deleted on {when}"), &body).await
+    }
 }
 
 fn build_transport(s: &SmtpConfig) -> Result<AsyncSmtpTransport<Tokio1Executor>> {

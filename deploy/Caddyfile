@@ -1,5 +1,7 @@
-# Replace with your server's domain name (DNS must point to this server).
-projects.prime.lk {
+# DOMAIN comes from the environment (GitHub secret DOMAIN, or docker-compose .env).
+# DNS for that name must point to this server, and ports 80 + 443 must be open.
+{$DOMAIN} {
+    encode zstd gzip
     request_body {
         max_size 110MB
     }

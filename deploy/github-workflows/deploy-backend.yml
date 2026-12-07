@@ -1,0 +1,153 @@
+# Backend: test → build Docker image (GitHub Container Registry) → deploy to Docker Swarm.
+# Runs on every push to the `deploy` branch that touches the server, and from the Actions tab.
+# Secrets it needs: see docs/DEPLOYMENT.md.
+name: Deploy backend
+
+on:
+  push:
+    branches: [deploy]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deploy/Dockerfile"
+      - "deploy/stack.yml"
+      - "deploy/Caddyfile"
+      - "deploy/swarm-deploy.sh"
+      - ".dockerignore"
+      - "tests/api_test.py"
+      - ".github/workflows/deploy-backend.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false      # never stop a deploy half-way
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        run: cargo test --workspace
+      - name: API end-to-end tests
+        run: |
+          cargo build -p prime-server
+          pip install --quiet requests websocket-client
+          python3 tests/api_test.py target/debug/prime-server
+
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: name
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/primeprojects24-server"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "image=$repo:${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}
+            ${{ steps.name.outputs.repo }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    env:
+      SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+      SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT || '22' }}
+      SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+      DEPLOY_DIR: primeprojects24      # folder in the SSH user's home on the manager
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check secrets
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          SERVER_ENV: ${{ secrets.SERVER_ENV }}
+          DOMAIN: ${{ secrets.DOMAIN }}
+          GHCR_PULL_USER: ${{ secrets.GHCR_PULL_USER }}
+          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+        run: |
+          missing=""
+          for v in SSH_HOST SSH_USER SSH_KEY KNOWN SERVER_ENV DOMAIN GHCR_PULL_USER GHCR_PULL_TOKEN; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets for:$missing (see docs/DEPLOYMENT.md)"; exit 1
+          fi
+
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<CFG
+          Host manager
+            HostName $SSH_HOST
+            Port $SSH_PORT
+            User $SSH_USER
+            IdentityFile ~/.ssh/deploy_key
+            IdentitiesOnly yes
+            StrictHostKeyChecking yes
+            ServerAliveInterval 30
+          CFG
+          ssh manager "mkdir -p '$DEPLOY_DIR' && chmod 700 '$DEPLOY_DIR'"
+
+      - name: Upload stack files and settings
+        env:
+          SERVER_ENV: ${{ secrets.SERVER_ENV }}
+          FIREBASE_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+        run: |
+          scp deploy/stack.yml deploy/Caddyfile deploy/swarm-deploy.sh deploy/backup.sh "manager:$DEPLOY_DIR/"
+          printf '%s\n' "$SERVER_ENV" | ssh manager "umask 077 && cat > '$DEPLOY_DIR/.env'"
+          if [ -z "$FIREBASE_JSON" ]; then FIREBASE_JSON='{}'; fi    # optional: '{}' means push off
+          printf '%s\n' "$FIREBASE_JSON" | ssh manager "umask 077 && cat > '$DEPLOY_DIR/fcm-service-account.json'"
+
+      - name: Deploy to Docker Swarm
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          DOMAIN: ${{ secrets.DOMAIN }}
+          GHCR_USER: ${{ secrets.GHCR_PULL_USER }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
+        run: |
+          # Values go over stdin, not the command line, so they never show up in `ps` on the server.
+          {
+            printf 'export IMAGE=%q DOMAIN=%q GHCR_USER=%q GHCR_TOKEN=%q\n' "$IMAGE" "$DOMAIN" "$GHCR_USER" "$GHCR_TOKEN"
+            printf 'cd %q && chmod +x swarm-deploy.sh && ./swarm-deploy.sh\n' "$DEPLOY_DIR"
+          } | ssh manager bash -s
+
+      - name: Check the site answers
+        env:
+          DOMAIN: ${{ secrets.DOMAIN }}
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS "https://$DOMAIN/api/public-config" >/dev/null; then echo "https://$DOMAIN is up"; exit 0; fi
+            sleep 6
+          done
+          echo "::warning::https://$DOMAIN did not answer yet (DNS or certificate may still be settling)."

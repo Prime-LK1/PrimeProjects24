@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PrimeProjects24</title>
+  <link rel="icon" href="img/icon.png" />
+  <link rel="stylesheet" href="css/app.css" />
+  <script>
+    // Apply the saved theme before first paint (no white flash in dark mode).
+    (function () {
+      var t = localStorage.getItem("pp24.theme") || "system";
+      if (t === "system") t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+</head>
+<body>
+  <div id="app"></div>
+  <div class="toasts" id="toasts"></div>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

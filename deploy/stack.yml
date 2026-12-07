@@ -1,0 +1,89 @@
+# Docker Swarm stack for the PrimeProjects24 server.
+# Deployed automatically by .github/workflows/deploy-backend.yml (push to the `deploy` branch).
+# Manual deploy on the swarm manager (from the folder holding this file, .env and Caddyfile):
+#   export IMAGE=ghcr.io/<owner>/primeprojects24-server:latest DOMAIN=projects.prime.lk \
+#          CADDY_CONFIG=caddy_manual FCM_SECRET=fcm_manual FCM_FILE=
+#   docker stack deploy -c stack.yml --with-registry-auth primeprojects24
+#
+# The server keeps its SQLite database and uploaded files in the `prime-data` volume, so it
+# runs as ONE replica pinned to the node labelled pp24.data=true (the workflow labels the
+# manager the first time). Never scale it above 1.
+
+services:
+  server:
+    image: ${IMAGE:?IMAGE is required}
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+      BIND_ADDR: 0.0.0.0:8080
+      FCM_SERVICE_ACCOUNT_FILE: ${FCM_FILE:-}
+    volumes:
+      - prime-data:/data
+    secrets:
+      - source: fcm
+        target: fcm-service-account.json
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /api/public-config HTTP/1.0\\r\\n\\r\\n\" >&3 && grep -q \" 200 \" <&3'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      replicas: 1
+      endpoint_mode: dnsrr       # one replica: plain DNS, no virtual IP
+      placement:
+        constraints: [node.labels.pp24.data == true]
+      update_config:
+        order: stop-first        # SQLite: never two servers on the same database
+        failure_action: rollback
+        monitor: 30s
+      rollback_config:
+        order: stop-first
+      restart_policy:
+        condition: any
+        delay: 5s
+
+  caddy:                          # HTTPS with automatic Let's Encrypt certificates
+    image: caddy:2
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN is required}
+    ports:
+      - { target: 80, published: 80, protocol: tcp, mode: host }
+      - { target: 443, published: 443, protocol: tcp, mode: host }
+      - { target: 443, published: 443, protocol: udp, mode: host }
+    configs:
+      - source: caddyfile
+        target: /etc/caddy/Caddyfile
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [internal]
+    deploy:
+      replicas: 1
+      placement:
+        constraints: [node.labels.pp24.data == true]
+      update_config:
+        order: stop-first        # host ports can't be shared
+      restart_policy:
+        condition: any
+
+networks:
+  internal:
+    driver: overlay
+
+volumes:
+  prime-data:
+  caddy-data:
+  caddy-config:
+
+# Swarm configs and secrets can't change in place, so the workflow names them by content hash.
+configs:
+  caddyfile:
+    name: ${CADDY_CONFIG:?CADDY_CONFIG is required}
+    file: ./Caddyfile
+
+secrets:
+  fcm:
+    name: ${FCM_SECRET:?FCM_SECRET is required}
+    file: ./fcm-service-account.json

@@ -150,6 +150,9 @@ pub struct AuthUser {
     pub full_name: String,
     pub role: Role,
     pub must_change_password: bool,
+    /// Effective task authorities (admins always have both).
+    pub can_create_tasks: bool,
+    pub can_delete_tasks: bool,
 }
 
 /// Signed-in user who may still have to change their one-time password.
@@ -159,34 +162,73 @@ pub struct PendingUser(pub AuthUser);
 /// Signed-in user with a permanent password (the normal case).
 pub struct CurrentUser(pub AuthUser);
 
-async fn load_user(parts: &Parts, state: &AppState) -> Result<AuthUser, AppError> {
-    let header = parts
+fn bearer(parts: &Parts) -> Option<&str> {
+    parts
         .headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .ok_or(AppError::Unauthorized)?;
-    let token = header
-        .strip_prefix("Bearer ")
-        .ok_or(AppError::Unauthorized)?;
-    let claims = decode_access_token(state, token).ok_or(AppError::Unauthorized)?;
+        .and_then(|h| h.strip_prefix("Bearer "))
+}
 
-    let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
-        "SELECT id, full_name, role, must_change_password, is_active FROM users WHERE id = ?",
+async fn load_user(parts: &Parts, state: &AppState) -> Result<AuthUser, AppError> {
+    let token = bearer(parts).ok_or(AppError::Unauthorized)?;
+    user_from_token(state, token).await
+}
+
+/// Validates an access token and loads the (active) user it belongs to.
+pub async fn user_from_token(state: &AppState, token: &str) -> Result<AuthUser, AppError> {
+    let claims = decode_access_token(state, token).ok_or(AppError::Unauthorized)?;
+    type Row = (String, String, String, bool, bool, bool, bool);
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT id, full_name, role, must_change_password, is_active, can_create_tasks, can_delete_tasks FROM users WHERE id = ?",
     )
     .bind(&claims.sub)
     .fetch_optional(&state.db)
     .await?;
-    let (id, full_name, role, must_change_password, is_active) =
+    let (id, full_name, role, must_change_password, is_active, can_create, can_delete) =
         row.ok_or(AppError::Unauthorized)?;
     if !is_active {
         return Err(AppError::Unauthorized);
     }
+    let role = Role::parse(&role).ok_or_else(|| anyhow!("bad role in db"))?;
     Ok(AuthUser {
         id,
         full_name,
-        role: Role::parse(&role).ok_or_else(|| anyhow!("bad role in db"))?,
         must_change_password,
+        can_create_tasks: role.can_manage_users() || can_create,
+        can_delete_tasks: role.can_manage_users() || can_delete,
+        role,
     })
+}
+
+/// Like `CurrentUser`, but also accepts the token as `?token=…` in the URL.
+/// Used for the WebSocket and file downloads (e.g. `<img src>`), where
+/// setting an Authorization header is not always possible.
+pub struct TokenUser(pub AuthUser);
+
+impl FromRequestParts<AppState> for TokenUser {
+    type Rejection = AppError;
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let from_query = parts.uri.query().and_then(|q| {
+            q.split('&')
+                .find_map(|kv| kv.strip_prefix("token="))
+                .map(str::to_string)
+        });
+        let token = match bearer(parts) {
+            Some(t) => t.to_string(),
+            None => from_query.ok_or(AppError::Unauthorized)?,
+        };
+        let user = user_from_token(state, &token).await?;
+        if user.must_change_password {
+            return Err(AppError::forbidden(
+                "You must change your one-time password before continuing",
+            ));
+        }
+        Ok(TokenUser(user))
+    }
 }
 
 impl FromRequestParts<AppState> for PendingUser {

@@ -17,6 +17,16 @@ pub struct Config {
     pub access_token_minutes: i64,
     pub refresh_token_days: i64,
     pub otp_valid_hours: i64,
+    /// Offset used when times are written into emails, notifications and chat messages.
+    pub utc_offset_minutes: i64,
+    /// Self-registration: "off", "approval" (default) or "open".
+    pub signup_mode: String,
+    /// If not empty, only these email domains may sign up (e.g. prime.lk).
+    pub allowed_email_domains: Vec<String>,
+    /// Firebase service-account JSON for mobile push notifications.
+    pub fcm_service_account_file: Option<String>,
+    /// Lowest role that may run task reports (member / manager / admin / super_admin).
+    pub report_min_role: String,
 }
 
 #[derive(Clone, Debug)]
@@ -27,6 +37,18 @@ pub struct SmtpConfig {
     pub password: String,
     /// "starttls" (port 587, default), "tls" (port 465) or "none" (local relay).
     pub security: String,
+}
+
+/// "+05:30" → 330, "-04:00" → -240
+fn parse_offset(s: &str) -> Option<i64> {
+    let (sign, rest) = match s.as_bytes().first()? {
+        b'+' => (1, &s[1..]),
+        b'-' => (-1, &s[1..]),
+        _ => (1, s),
+    };
+    let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
+    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+    (h <= 14 && m < 60).then_some(sign * (h * 60 + m))
 }
 
 fn var(name: &str) -> Option<String> {
@@ -52,7 +74,9 @@ impl Config {
             bail!("JWT_SECRET must be at least 32 characters");
         }
 
-        let smtp = match var("SMTP_HOST") {
+        // DEV_MAIL=true writes emails to DATA_DIR/dev-mail instead of sending them (local testing).
+        let dev_mail = var_or("DEV_MAIL", "false") == "true";
+        let smtp = match var("SMTP_HOST").filter(|_| !dev_mail) {
             Some(host) => Some(SmtpConfig {
                 host,
                 port: var_or("SMTP_PORT", "587")
@@ -79,6 +103,22 @@ impl Config {
             access_token_minutes: var_or("ACCESS_TOKEN_MINUTES", "15").parse().unwrap_or(15),
             refresh_token_days: var_or("REFRESH_TOKEN_DAYS", "30").parse().unwrap_or(30),
             otp_valid_hours: var_or("OTP_VALID_HOURS", "24").parse().unwrap_or(24),
+            signup_mode: match var_or("SIGNUP_MODE", "approval").to_lowercase().as_str() {
+                m @ ("off" | "approval" | "open") => m.to_string(),
+                other => bail!("SIGNUP_MODE must be off, approval or open (got {other:?})"),
+            },
+            allowed_email_domains: var_or("ALLOWED_EMAIL_DOMAINS", "")
+                .split(',')
+                .map(|d| d.trim().trim_start_matches('@').to_lowercase())
+                .filter(|d| !d.is_empty())
+                .collect(),
+            fcm_service_account_file: var("FCM_SERVICE_ACCOUNT_FILE"),
+            report_min_role: match var_or("REPORT_MIN_ROLE", "manager").as_str() {
+                r @ ("member" | "manager" | "admin" | "super_admin") => r.to_string(),
+                other => bail!("REPORT_MIN_ROLE must be member, manager, admin or super_admin (got {other:?})"),
+            },
+            utc_offset_minutes: parse_offset(&var_or("UTC_OFFSET", "+05:30"))
+                .context("UTC_OFFSET must look like +05:30")?,
         })
     }
 }

@@ -1,0 +1,15 @@
+# Keep the server image build small and free of secrets.
+target
+desktop
+mobile
+dist
+data
+secrets
+tests
+docs
+.git
+.github
+.env
+*.jks
+*service-account*.json
+*.apk

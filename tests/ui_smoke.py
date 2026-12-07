@@ -1,0 +1,328 @@
+#!/usr/bin/env python3
+"""Smoke test of the desktop UI in Chrome against a real server with demo data.
+
+    cargo build -p prime-server
+    python3 tests/ui_smoke.py target/debug/prime-server [screenshot-dir]
+
+Needs: pip install requests playwright  (and Google Chrome or `playwright install chromium`)
+The desktop shell (tray, native notifications, downloads) is Tauri-only; in the
+browser the UI uses its built-in fallbacks.
+"""
+
+import functools
+import glob
+import http.server
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import requests
+from playwright.sync_api import sync_playwright
+
+PORT, UI_PORT = 18090, 18091
+API = f"http://127.0.0.1:{PORT}/api"
+UI_DIR = os.path.join(os.path.dirname(__file__), "..", "desktop", "ui")
+
+
+def call(method, path, token=None, **kw):
+    r = requests.request(method, API + path, headers={"Authorization": f"Bearer {token}"} if token else {}, timeout=10, **kw)
+    assert r.ok, (path, r.status_code, r.text)
+    return r.json()
+
+
+def otp(data_dir, email):
+    safe = re.sub(r"[^A-Za-z0-9]", "_", email)
+    for _ in range(50):
+        files = sorted(glob.glob(os.path.join(data_dir, "dev-mail", f"*-{safe}.txt")))
+        if files:
+            return re.search(r"password:\s+(\S+)", open(files[-1]).read()).group(1)
+        time.sleep(0.1)
+    raise RuntimeError("no mail")
+
+
+def activate(data_dir, email, pw):
+    t = call("POST", "/auth/login", json={"email": email, "password": otp(data_dir, email)})
+    return call("POST", "/auth/change-password", t["access_token"], json={"current_password": otp(data_dir, email), "new_password": pw})["access_token"]
+
+
+def seed(data_dir):
+    boss = activate(data_dir, "boss@prime.lk", "BossPass2026")
+    ids = {}
+    for email, name, role in [("mala@prime.lk", "Mala Perera", "manager"), ("kasun@prime.lk", "Kasun Silva", "member"),
+                              ("nimal@prime.lk", "Nimal Fernando", "member"), ("sam@prime.lk", "Samanthi Jay", "member"),
+                              ("new@prime.lk", "Ruwan New", "member")]:
+        ids[email] = call("POST", "/users", boss, json={"email": email, "full_name": name, "role": role})["user"]["id"]
+    mgr = activate(data_dir, "mala@prime.lk", "MgrPass2026")
+    kas = activate(data_dir, "kasun@prime.lk", "KasPass2026")
+    activate(data_dir, "nimal@prime.lk", "NimPass2026")
+    sam = activate(data_dir, "sam@prime.lk", "SamPass2026")
+    now = int(time.time() * 1000)
+    day = 86_400_000
+    t1 = call("POST", "/tasks", mgr, json={"title": "Prepare Q1 site budget", "description": "Collect quotes from the three suppliers and draft the budget sheet.\nShare with finance by Friday.",
+                                          "priority": "high", "deadline": now + 3 * day, "assignee_ids": [ids["kasun@prime.lk"], ids["nimal@prime.lk"]], "watcher_ids": [ids["sam@prime.lk"]]})
+    call("POST", f"/tasks/{t1['id']}/status", kas, json={"status": "ongoing"})
+    call("POST", f"/conversations/{t1['conversation_id']}/messages", sam, json={"body": "I have last year's figures if you need them."})
+    call("POST", f"/conversations/{t1['conversation_id']}/messages", kas, json={"body": "Yes please, send them over 👍"})
+    f = requests.post(API + "/files", headers={"Authorization": f"Bearer {kas}"}, files={"file": ("supplier-quotes.pdf", b"%PDF-1.4 demo")}).json()
+    call("POST", f"/tasks/{t1['id']}/attachments", kas, json={"attachment_ids": [f["id"]]})
+    call("POST", "/tasks", mgr, json={"title": "Safety inspection — Block B", "priority": "urgent", "deadline": now + 1500,
+                                      "assignee_ids": [ids["kasun@prime.lk"]]})
+    call("POST", "/tasks", mgr, json={"title": "Update client contact list", "priority": "low", "deadline": now + 10 * day,
+                                      "assignee_ids": [ids["nimal@prime.lk"]], "watcher_ids": [ids["kasun@prime.lk"]]})
+    t4 = call("POST", "/tasks", mgr, json={"title": "Order office supplies", "deadline": now + 2 * day, "assignee_ids": [ids["kasun@prime.lk"]]})
+    call("POST", f"/tasks/{t4['id']}/status", kas, json={"status": "completed"})
+    main = next(c for c in call("GET", "/conversations", kas) if c["kind"] == "main")
+    call("POST", f"/conversations/{main['id']}/messages", mgr, json={"body": "Good morning everyone! Weekly meeting moved to 10:30."})
+    call("POST", f"/conversations/{main['id']}/messages", kas, json={"body": "Noted, thanks Mala."})
+    dm = call("POST", "/conversations/direct", kas, json={"user_id": ids["mala@prime.lk"]})
+    call("POST", f"/conversations/{dm['id']}/messages", kas, json={"body": "Hi Mala, the budget draft is almost ready."})
+    call("POST", "/conversations/group", sam, json={"name": "Site team", "member_ids": [ids["mala@prime.lk"], ids["kasun@prime.lk"]]})
+    time.sleep(2.5)  # let the scheduler mark the inspection task overdue
+    return {"kasun_dm": dm["id"], "kas_token": kas, "main": main["id"], "data_dir": data_dir}
+
+
+def latest_code(data_dir, email):
+    safe = re.sub(r"[^A-Za-z0-9]", "_", email)
+    for _ in range(50):
+        files = sorted(glob.glob(os.path.join(data_dir, "dev-mail", f"*-{safe}.txt")))
+        if files:
+            m = re.search(r"code is:\s+(\d{6})", open(files[-1]).read())
+            if m:
+                return m.group(1)
+        time.sleep(0.1)
+    raise RuntimeError("no code mail")
+
+
+def main(server_bin, shots):
+    os.makedirs(shots, exist_ok=True)
+    data_dir = tempfile.mkdtemp(prefix="prime-ui-")
+    env = dict(os.environ, DATA_DIR=data_dir, BIND_ADDR=f"127.0.0.1:{PORT}", JWT_SECRET="ui-test-secret-ui-test-secret-1234567",
+               SUPER_ADMIN_EMAIL="boss@prime.lk", SUPER_ADMIN_NAME="Prime Boss", SCHEDULER_INTERVAL_SECS="1", RUST_LOG="warn",
+               SIGNUP_MODE="approval", ALLOWED_EMAIL_DOMAINS="prime.lk")
+    env.pop("SMTP_HOST", None)
+    server = subprocess.Popen([server_bin], env=env)
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=UI_DIR)
+    handler.log_message = lambda *a: None
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", UI_PORT), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    errors = []
+    try:
+        for _ in range(100):
+            try:
+                requests.get(API + "/health", timeout=1)
+                break
+            except requests.ConnectionError:
+                time.sleep(0.1)
+        ctx_data = seed(data_dir)
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path="/usr/bin/google-chrome" if os.path.exists("/usr/bin/google-chrome") else None)
+            page = browser.new_page(viewport={"width": 1366, "height": 820})
+            page.on("console", lambda m: m.type == "error" and errors.append(m.text))
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.add_init_script(f"localStorage.setItem('pp24.server', 'http://127.0.0.1:{PORT}'); localStorage.setItem('pp24.notify', 'off');")
+            page.goto(f"http://127.0.0.1:{UI_PORT}/index.html")
+            try:
+                run_ui(page, shots, ctx_data)
+            except Exception:
+                page.screenshot(path=f"{shots}/FAILED.png")
+                print("console errors:", errors)
+                raise
+            browser.close()
+    finally:
+        server.terminate()
+        httpd.shutdown()
+    # "Failed to load resource" = an HTTP error the UI handled (e.g. the deliberate wrong password).
+    noise = [e for e in errors if "favicon" not in e and "Failed to load resource" not in e]
+    assert not noise, "console errors:\n" + "\n".join(noise)
+    print("\nUI smoke test passed, no console errors. Screenshots in", shots)
+
+
+def run_ui(page, shots, ctx_data):
+    if True:
+        if True:
+
+            page.wait_for_selector(".auth-card")
+            page.screenshot(path=f"{shots}/01-login.png")
+
+            # self-registration (approval mode, company domain only)
+            page.click("button:has-text('Create an account')")
+            page.fill("input[autocomplete=name]", "Ruwan Signup")
+            page.fill("input[type=email]", "ruwan@gmail.com")
+            page.click("button:has-text('Email me a code')")
+            page.wait_for_selector(".error-text:has-text('@prime.lk')")
+            page.fill("input[type=email]", "ruwan.s@prime.lk")
+            page.click("button:has-text('Email me a code')")
+            page.wait_for_selector("input[autocomplete=one-time-code]")
+            code = latest_code(ctx_data["data_dir"], "ruwan.s@prime.lk")
+            page.fill("input[autocomplete=one-time-code]", code)
+            page.fill("input[autocomplete=new-password] >> nth=0", "RuwanPass2026")
+            page.fill("input[autocomplete=new-password] >> nth=1", "RuwanPass2026")
+            page.click("button:has-text('Create account')")
+            page.wait_for_selector(".auth-card:has-text('administrator needs to approve')")
+            page.screenshot(path=f"{shots}/01b-signup-pending.png")
+            page.click("button:has-text('Back to sign in')")
+            page.wait_for_selector("button:has-text('Create an account')")
+            print("  ok  sign-up with email code; waits for approval")
+            page.fill("input[type=email]", "mala@prime.lk")
+            page.fill("input[type=password]", "wrong")
+            page.click("button[type=submit]")
+            page.wait_for_selector(".error-text:has-text('Incorrect')")
+            page.fill("input[type=password]", "MgrPass2026")
+            page.click("button[type=submit]")
+            page.wait_for_selector(".nav")
+            page.wait_for_selector(".list-item .title:has-text('Prepare Q1 site budget')")
+            assert page.locator(".pane-list .list-item").count() == 4, "manager sees her 4 tasks"
+            page.click(".list-item:has-text('Prepare Q1 site budget')")
+            page.wait_for_selector(".task-head h1:has-text('Prepare Q1 site budget')")
+            page.wait_for_selector(".bubble:has-text('last year')")
+            page.wait_for_selector(".task-files .file:has-text('supplier-quotes.pdf')")
+            page.screenshot(path=f"{shots}/02-task-detail.png")
+            print("  ok  login, task list and task detail with chat and files")
+
+            # the session is kept: reopening the app goes straight in
+            page.reload()
+            page.wait_for_selector(".nav")
+            assert page.locator(".auth-card").count() == 0
+            print("  ok  stays signed in after reopening the app")
+
+            # overdue task → completing requires a reason
+            page.click(".list-item:has-text('Safety inspection')")
+            page.wait_for_selector(".task-head .status.overdue")
+            page.click("button:has-text('Mark completed')")
+            page.wait_for_selector(".modal:has-text('reason required')")
+            page.click(".modal button:has-text('Complete task')")
+            page.wait_for_selector(".toast.error:has-text('reason')")
+            page.fill(".modal textarea", "Inspector was only available today")
+            page.click(".modal button:has-text('Complete task')")
+            page.wait_for_selector(".task-head .status.completed")
+            page.wait_for_selector(".reason-box:has-text('Inspector was only available today')")
+            print("  ok  overdue completion requires a reason")
+
+            # new task via the form
+            page.click("button:has-text('New task')")
+            page.fill(".modal label:has-text('Title') input", "Prepare tender documents")
+            page.fill(".modal label:has-text('Assign to') input", "Nimal")
+            page.click(".picker .opt:has-text('Nimal Fernando')")
+            page.screenshot(path=f"{shots}/03-new-task.png")
+            page.click(".modal button:has-text('Create task')")
+            page.wait_for_selector(".task-head h1:text-is('Prepare tender documents')")
+            print("  ok  create task from the form")
+
+            # live: Kasun posts in the DM → manager's chat list updates without reload
+            page.click(".nav a[data-route=chats]")
+            page.wait_for_selector(".list-item:has-text('Kasun Silva')")
+            call("POST", f"/conversations/{ctx_data['kasun_dm']}/messages", ctx_data["kas_token"], json={"body": "Sent you the draft just now."})
+            page.wait_for_selector(".list-item:has-text('Sent you the draft just now.')")
+            page.click(".list-item:has-text('Kasun Silva')")
+            page.wait_for_selector(".bubble:has-text('Sent you the draft')")
+            page.fill(".composer textarea", "Thanks Kasun, reviewing now.")
+            page.keyboard.press("Enter")
+            page.wait_for_selector(".msg.mine .bubble:has-text('reviewing now')")
+            page.set_input_files(".composer input[type=file]", files=[{"name": "site-photo.png", "mimeType": "image/png",
+                                 "buffer": open(os.path.join(UI_DIR, "img", "icon.png"), "rb").read()}])
+            page.wait_for_function("document.querySelector('.pending-file .progress > div')?.style.width === '100%'")
+            page.click(".composer button[title=Send]")
+            page.wait_for_selector(".msg.mine img.thumb")
+            page.wait_for_function("[...document.querySelectorAll('img.thumb')].every(i => i.complete && i.naturalWidth > 0)")
+            page.screenshot(path=f"{shots}/04-chat.png")
+            print("  ok  live message, send text, upload and show image")
+
+            # read receipts: Kasun reads → my ticks turn blue live; Message info lists him
+            assert page.locator(".msg.mine .ticks.all").count() == 0, "not seen yet"
+            call("POST", f"/conversations/{ctx_data['kasun_dm']}/read", ctx_data["kas_token"])
+            page.wait_for_selector(".msg.mine .ticks.all")
+            page.wait_for_selector("button.seen:has-text('Seen')")
+            page.locator(".msg.mine .ticks").last.click()
+            page.wait_for_selector(".modal:has-text('Message info') :text('Kasun Silva')")
+            page.screenshot(path=f"{shots}/04b-message-info.png")
+            page.keyboard.press("Escape")
+            print("  ok  seen ticks update live; message info shows who saw it")
+
+            # dark theme
+            page.click(".nav .me button")
+            page.wait_for_function("document.documentElement.dataset.theme === 'dark'")
+            page.click(".list-item:has-text('Site team')")
+            page.wait_for_selector(".sys:has-text('created the group')")
+            page.screenshot(path=f"{shots}/05-chat-dark.png")
+            page.click(".nav a[data-route=tasks]")
+            page.click(".list-item:has-text('Prepare Q1 site budget')")
+            page.wait_for_selector(".bubble:has-text('last year')")
+            page.screenshot(path=f"{shots}/06-task-dark.png")
+            print("  ok  dark theme")
+
+            page.click(".nav a[data-route=users]")
+            page.wait_for_selector("td:has-text('kasun@prime.lk')")
+            page.screenshot(path=f"{shots}/07-users-dark.png")
+            page.click(".nav a[data-route=notifications]")
+            page.wait_for_selector(".page-head:has-text('Notifications')")
+            page.click(".nav a[data-route=settings]")
+            page.wait_for_selector("h3:has-text('Appearance')")
+            page.click(".chip:has-text('Light')")
+            page.screenshot(path=f"{shots}/08-settings.png")
+
+            # sign in on a phone: QR dialog, phone redeems it, desktop confirms
+            page.click("button:has-text('Show QR code')")
+            page.wait_for_selector(".modal:has-text('Sign in on your phone')")
+            page.fill(".modal label:has-text('Server address for the phone') input", "http://192.168.1.25:8080")
+            with page.expect_response(lambda r: r.url.endswith("/api/auth/qr")) as resp:
+                page.click(".modal button:has-text('New code')")
+            url = resp.value.json()["url"]
+            page.wait_for_selector(".modal svg")
+            page.wait_for_selector(".modal :text('works once')")
+            page.screenshot(path=f"{shots}/08b-phone-qr.png")
+            token = url.split("token=")[1]
+            r = requests.post(API + "/auth/qr/redeem", json={"token": token}, timeout=10)
+            assert r.status_code == 200 and r.json()["user"]["email"] == "mala@prime.lk", r.text
+            page.wait_for_selector(".toast:has-text('Signed in on your phone')")
+            assert page.locator(".modal").count() == 0
+            print("  ok  QR sign-in: desktop shows code, phone redeems, desktop confirms")
+            print("  ok  users, notifications, settings pages")
+
+            # reports (manager): summary, people, tasks, export, print layout
+            page.click(".nav a[data-route=reports]")
+            page.wait_for_selector(".tiles .tile")
+            page.fill(".report-filters label:has-text('Deadline from') input", "2020-01-01")
+            page.fill(".report-filters label:has-text('Deadline to') input", "2099-12-31")
+            page.click("button:has-text('Run report')")
+            page.wait_for_selector(".report td:has-text('Inspector was only available today')")
+            page.wait_for_selector(".report td:has-text('Kasun Silva')")
+            page.screenshot(path=f"{shots}/09a-reports.png", full_page=True)
+            with page.context.expect_event("request", lambda r: "format=xlsx" in r.url) as req:
+                page.click("button:has-text('Excel')")
+            assert "token=" in req.value.url
+            for extra in page.context.pages[1:]:
+                extra.close()
+            page.emulate_media(media="print")
+            page.screenshot(path=f"{shots}/09b-reports-print.png", full_page=True)
+            assert page.locator(".nav").is_hidden()
+            page.emulate_media(media="screen")
+            print("  ok  reports: run, export to Excel, print / PDF layout")
+
+            # administrator: approve the sign-up and grant task permissions
+            page.click(".nav a[data-route=settings]")
+            page.click("button:has-text('Sign out')")
+            page.wait_for_selector(".auth-card")
+            page.fill("input[type=email]", "boss@prime.lk")
+            page.fill("input[type=password]", "BossPass2026")
+            page.click("button[type=submit]")
+            page.wait_for_selector(".nav")
+            page.click(".nav a[data-route=users]")
+            page.wait_for_selector(".card:has-text('Waiting for approval') :text('Ruwan Signup')")
+            page.screenshot(path=f"{shots}/09-users-approval.png")
+            page.click(".card:has-text('Ruwan Signup') button:has-text('Approve')")
+            page.wait_for_selector("tr:has-text('ruwan.s@prime.lk')")
+            row = page.locator("tr:has-text('ruwan.s@prime.lk')")
+            row.locator("td:nth-child(4) input[type=checkbox]").check()
+            page.wait_for_selector(".toast:has-text('can now create tasks')")
+            r = requests.post(API + "/auth/login", json={"email": "ruwan.s@prime.lk", "password": "RuwanPass2026"}, timeout=10).json()
+            assert r["user"]["can_create_tasks"] and not r["user"]["can_delete_tasks"], r["user"]
+            page.screenshot(path=f"{shots}/10-users-permissions.png")
+            print("  ok  admin approves sign-up and grants 'create tasks'")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "target/debug/prime-server", sys.argv[2] if len(sys.argv) > 2 else "/tmp/pp24-shots")

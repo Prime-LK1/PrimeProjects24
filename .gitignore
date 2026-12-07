@@ -1,5 +1,16 @@
 /target
+/desktop/src-tauri/target
+/desktop/src-tauri/gen
 /data
+/dist
+/secrets
+*.jks
+*.keystore
+mobile/android/key.properties
+firebase-service-account*.json
+*service-account*.json
+mobile/android/app/google-services.json
+mobile/ios/Runner/GoogleService-Info.plist
 .env
 *.db
 *.db-shm

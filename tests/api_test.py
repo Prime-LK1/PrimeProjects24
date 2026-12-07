@@ -18,7 +18,11 @@ import sys
 import tempfile
 import time
 
+import json
+import threading
+
 import requests
+import websocket  # pip install websocket-client
 
 PORT = 18080
 BASE = f"http://127.0.0.1:{PORT}/api"
@@ -74,8 +78,13 @@ def main(server_bin):
                SUPER_ADMIN_EMAIL="boss@prime.lk",
                SUPER_ADMIN_NAME="Prime Boss",
                SCHEDULER_INTERVAL_SECS="1",
+               SIGNUP_MODE="approval",
+               FILE_JOB_EVERY_TICKS="1",
+               ALLOWED_EMAIL_DOMAINS="prime.lk",
                RUST_LOG="warn")
     env.pop("SMTP_HOST", None)
+    fcm = start_fake_fcm(data_dir)
+    env.update(FCM_SERVICE_ACCOUNT_FILE=fcm["account_file"], FCM_API_BASE=fcm["base"])
     server = subprocess.Popen([server_bin], env=env)
     try:
         for _ in range(100):
@@ -84,7 +93,11 @@ def main(server_bin):
                     break
             except requests.ConnectionError:
                 time.sleep(0.1)
-        run(data_dir)
+        ctx = run(data_dir)
+        run_chat(ctx)
+        run_signup_permissions_receipts(ctx, data_dir)
+        run_push_and_qr(ctx, fcm)
+        run_reports_limits_expiry(ctx, data_dir)
     finally:
         server.terminate()
         server.wait()
@@ -216,6 +229,454 @@ def run(data_dir):
     check(unread > 0 and call("GET", "/notifications/unread-count", kas).json()["unread"] == 0, "mark notifications read")
     check(call("DELETE", f"/tasks/{tid}", mgr).status_code == 200, "creator deletes task")
     check(call("GET", f"/tasks/{tid}", mgr).status_code == 404, "deleted task gone")
+    return dict(admin=admin, mgr=mgr, kas=kas, nim=nim, sam=sam, mgr_id=mgr_id, kas_id=kas_id, nim_id=nim_id, sam_id=sam_id)
+
+
+class Live:
+    """Collects real-time events from the WebSocket for one user."""
+
+    def __init__(self, token):
+        self.events = []
+        self.ws = websocket.create_connection(f"ws://127.0.0.1:{PORT}/api/ws?token={token}", timeout=10)
+        self.hello = json.loads(self.ws.recv())
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        try:
+            while True:
+                msg = self.ws.recv()
+                if msg:
+                    self.events.append(json.loads(msg))
+        except Exception:
+            pass
+
+    def send(self, obj):
+        self.ws.send(json.dumps(obj))
+
+    def wait_for(self, pred, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            for e in list(self.events):
+                if pred(e):
+                    return e
+            time.sleep(0.05)
+        return None
+
+
+def upload(token, name, data):
+    return requests.post(BASE + "/files", headers={"Authorization": f"Bearer {token}"},
+                         files={"file": (name, data)}, timeout=120)
+
+
+def run_chat(c):
+    admin, mgr, kas, nim, sam = c["admin"], c["mgr"], c["kas"], c["nim"], c["sam"]
+    mgr_id, kas_id, nim_id, sam_id = c["mgr_id"], c["kas_id"], c["nim_id"], c["sam_id"]
+
+    print("Real-time connection")
+    live_kas, live_sam, live_mgr = Live(kas), Live(sam), Live(mgr)
+    check(live_kas.hello == {"type": "hello", "user_id": kas_id}, "WebSocket connects with token")
+    try:
+        websocket.create_connection(f"ws://127.0.0.1:{PORT}/api/ws?token=bad", timeout=5)
+        check(False, "bad token rejected")
+    except websocket.WebSocketBadStatusException:
+        check(True, "WebSocket rejects bad token")
+
+    print("Main chat")
+    convs = call("GET", "/conversations", kas).json()
+    main = next(x for x in convs if x["kind"] == "main")
+    check(main["member_count"] == 7, "everyone is in the main chat")
+    r = call("POST", f"/conversations/{main['id']}/messages", kas, json={"body": "Hello team"})
+    check(r.status_code == 200 and r.json()["sender"]["id"] == kas_id, "post in main chat")
+    check(live_sam.wait_for(lambda e: e["type"] == "message_new" and e["message"]["body"] == "Hello team") is not None,
+          "other users receive the message live")
+    nim_main = next(x for x in call("GET", "/conversations", nim).json() if x["kind"] == "main")
+    check(nim_main["unread_count"] == 1 and nim_main["last_message"]["body"] == "Hello team", "unread count and preview")
+    call("POST", f"/conversations/{main['id']}/read", nim)
+    nim_main = next(x for x in call("GET", "/conversations", nim).json() if x["kind"] == "main")
+    check(nim_main["unread_count"] == 0, "mark conversation read")
+    check(call("POST", f"/conversations/{main['id']}/messages", kas, json={"body": "   "}).status_code == 400, "empty message rejected")
+
+    print("Direct chats")
+    r = call("POST", "/conversations/direct", mgr, json={"user_id": kas_id})
+    dm = r.json()
+    check(r.status_code == 200 and dm["name"] == "Kasun Member" and dm["kind"] == "direct", "manager opens direct chat")
+    check(call("POST", "/conversations/direct", kas, json={"user_id": mgr_id}).json()["id"] == dm["id"], "same chat from both sides")
+    check(call("POST", "/conversations/direct", kas, json={"user_id": kas_id}).status_code == 400, "no chat with yourself")
+    check(call("GET", f"/conversations/{dm['id']}/messages", admin).status_code == 404, "admins cannot read others' direct chats")
+    call("POST", f"/conversations/{dm['id']}/messages", mgr, json={"body": "Can you check the budget?"})
+    e = live_kas.wait_for(lambda e: e["type"] == "message_new" and e["message"]["conversation_id"] == dm["id"])
+    check(e is not None and e["muted"] is False, "recipient gets live message (for desktop notification)")
+    live_kas.send({"type": "typing", "conversation_id": dm["id"]})
+    check(live_mgr.wait_for(lambda e: e["type"] == "typing" and e["user"]["id"] == kas_id) is not None, "typing indicator")
+    call("POST", f"/conversations/{dm['id']}/mute", kas, json={"muted": True})
+    call("POST", f"/conversations/{dm['id']}/messages", mgr, json={"body": "ping"})
+    check(live_kas.wait_for(lambda e: e["type"] == "message_new" and e["message"]["body"] == "ping" and e["muted"]) is not None,
+          "muted chat flagged on live messages")
+
+    print("Messages: edit & delete")
+    m = call("POST", f"/conversations/{dm['id']}/messages", kas, json={"body": "Will do tmrw"}).json()
+    check(call("PATCH", f"/messages/{m['id']}", mgr, json={"body": "hack"}).status_code == 403, "cannot edit others' messages")
+    r = call("PATCH", f"/messages/{m['id']}", kas, json={"body": "Will do tomorrow"})
+    check(r.json()["body"] == "Will do tomorrow" and r.json()["edited_at"], "edit own message")
+    check(live_mgr.wait_for(lambda e: e["type"] == "message_updated" and e["message"]["id"] == m["id"]) is not None, "edit pushed live")
+    msgs = call("GET", f"/conversations/{dm['id']}/messages?limit=2", mgr).json()
+    check(len(msgs) == 2 and msgs[-1]["id"] == m["id"], "message history paging (oldest first)")
+    older = call("GET", f"/conversations/{dm['id']}/messages?before={msgs[0]['created_at']}", mgr).json()
+    check(len(older) >= 1, "load older messages")
+
+    print("Group chats")
+    r = call("POST", "/conversations/group", kas, json={"name": "Budget team", "member_ids": [nim_id]})
+    g = r.json()
+    check(r.status_code == 200 and g["member_count"] == 2 and g["can_manage"], "member creates a group chat")
+    check(call("GET", f"/conversations/{g['id']}/messages", sam).status_code == 404, "non-members cannot read the group")
+    check(call("POST", f"/conversations/{g['id']}/members", nim, json={"user_ids": [sam_id]}).status_code == 403,
+          "only group admins add members")
+    call("POST", f"/conversations/{g['id']}/members", kas, json={"user_ids": [sam_id]})
+    check(live_sam.wait_for(lambda e: e["type"] == "conversation_updated" and e["conversation_id"] == g["id"]) is not None,
+          "added member is told live")
+    msgs = call("GET", f"/conversations/{g['id']}/messages", sam).json()
+    check(any(x["kind"] == "system" and "added Sam Viewer" in x["body"] for x in msgs), "system message for added member")
+    r = call("PATCH", f"/conversations/{g['id']}", kas, json={"name": "Budget 2027"})
+    check(r.json()["name"] == "Budget 2027", "rename group")
+    call("DELETE", f"/conversations/{g['id']}/members/{sam_id}", kas)
+    check(live_sam.wait_for(lambda e: e["type"] == "conversation_removed") is not None, "removed member told live")
+    call("DELETE", f"/conversations/{g['id']}/members/{kas_id}", kas)
+    d = call("GET", f"/conversations/{g['id']}", nim).json()
+    check(d["members"][0]["user"]["id"] == nim_id and d["members"][0]["is_admin"], "last admin leaves → next member becomes admin")
+
+    print("Files")
+    r = upload(kas, "C:\\docs\\notes ü.txt", b"budget figures")
+    f = r.json()
+    check(r.status_code == 200 and f["file_name"] == "notes ü.txt" and f["mime_type"] == "text/plain" and f["expires_at"] is None,
+          "upload small file")
+    r = call("POST", f"/conversations/{dm['id']}/messages", kas, json={"body": "", "attachment_ids": [f["id"]]})
+    fm = r.json()
+    check(r.status_code == 200 and fm["kind"] == "file" and fm["attachments"][0]["id"] == f["id"], "send file in chat")
+    r = call("GET", f"/files/{f['id']}", mgr)
+    check(r.content == b"budget figures" and "filename*=UTF-8''notes%20%C3%BC.txt" in r.headers["content-disposition"],
+          "recipient downloads file")
+    check(requests.get(f"{BASE}/files/{f['id']}?token={mgr}", timeout=10).status_code == 200, "download with ?token=")
+    check(call("GET", f"/files/{f['id']}", sam).status_code == 404, "outsider cannot download")
+    check(call("POST", f"/conversations/{main['id']}/messages", kas, json={"attachment_ids": [f["id"]]}).status_code == 400,
+          "file cannot be reused in another message")
+    big = upload(kas, "video.mp4", b"\0" * (21 * 1024 * 1024)).json()
+    days = (big["expires_at"] - big["created_at"]) / 86_400_000
+    check(big["mime_type"] == "video/mp4" and days == 30, "file over 20 MB gets 30-day expiry")
+    r = upload(kas, "huge.bin", b"\0" * (100 * 1024 * 1024 + 1))
+    check(r.status_code == 413, "file over 100 MB rejected")
+    call("DELETE", f"/messages/{fm['id']}", kas)
+    check(call("GET", f"/files/{f['id']}", kas).status_code == 410, "deleting a message deletes its file")
+
+    print("Task chat & task files")
+    t = call("POST", "/tasks", mgr, json={"title": "Site visit report", "deadline": int(time.time() * 1000) + 86_400_000,
+                                         "assignee_ids": [kas_id], "watcher_ids": [sam_id]}).json()
+    conv = t["conversation_id"]
+    check(live_sam.wait_for(lambda e: e["type"] == "notification_new" and e["notification"]["data"].get("task_id") == t["id"]) is not None,
+          "viewer gets live notification (desktop popup)")
+    msgs = call("GET", f"/conversations/{conv}/messages", sam).json()
+    check(msgs[0]["kind"] == "system" and "created this task" in msgs[0]["body"], "task chat starts with system message")
+    r = call("POST", f"/conversations/{conv}/messages", sam, json={"body": "I can join the visit"})
+    check(r.status_code == 200, "viewer chats in task chat")
+    check(call("GET", f"/conversations/{conv}/messages", nim).status_code == 404, "unrelated user cannot read task chat")
+    check(call("GET", f"/conversations/{conv}/messages", admin).status_code == 200, "admin can read any task chat")
+    call("POST", f"/tasks/{t['id']}/status", kas, json={"status": "ongoing"})
+    check(live_sam.wait_for(lambda e: e["type"] == "message_new" and e["message"]["conversation_id"] == conv
+                            and "Pending → Ongoing" in e["message"]["body"]) is not None, "status change appears live in task chat")
+    check(live_sam.wait_for(lambda e: e["type"] == "task_updated" and e["task_id"] == t["id"]) is not None, "task_updated event")
+    f1 = upload(kas, "photo.jpg", b"\xff\xd8jpegdata").json()
+    f2 = upload(kas, "plan.pdf", b"%PDF-1.4").json()
+    r = call("POST", f"/tasks/{t['id']}/attachments", kas, json={"attachment_ids": [f1["id"], f2["id"]]})
+    check(r.status_code == 200 and len(r.json()["attachments"]) == 2, "assignee attaches several files to task")
+    check(call("GET", f"/files/{f2['id']}", sam).status_code == 200, "viewer downloads task file")
+    f3 = upload(sam, "x.txt", b"x").json()
+    check(call("POST", f"/tasks/{t['id']}/attachments", sam, json={"attachment_ids": [f3["id"]]}).status_code == 403,
+          "viewer cannot attach files to the task itself")
+    r = call("DELETE", f"/tasks/{t['id']}/attachments/{f1['id']}", mgr)
+    check([a["expired"] for a in r.json()["attachments"]] == [True, False], "creator removes a task file")
+
+    print("Devices & deactivation")
+    check(call("POST", "/devices", kas, json={"platform": "android", "token": "fcm-token-1"}).status_code == 200, "register phone")
+    check(call("POST", "/devices", kas, json={"platform": "windows", "token": "x"}).status_code == 400, "bad platform rejected")
+    call("PATCH", f"/users/{sam_id}", admin, json={"is_active": False})
+    time.sleep(0.5)
+    try:
+        live_sam.ws.send(json.dumps({"type": "ping"}))
+        time.sleep(0.3)
+        live_sam.ws.send(json.dumps({"type": "ping"}))
+        closed = not live_sam.ws.connected or live_sam.wait_for(lambda e: e["type"] == "pong", 1) is None
+    except Exception:
+        closed = True
+    check(closed, "deactivated user's live connection is closed")
+
+
+def run_signup_permissions_receipts(c, data_dir):
+    admin, mgr, kas, nim = c["admin"], c["mgr"], c["kas"], c["nim"]
+    kas_id, nim_id = c["kas_id"], c["nim_id"]
+
+    print("Self-registration")
+    pc = call("GET", "/public-config").json()
+    check(pc == {"signup_mode": "approval", "allowed_email_domains": ["prime.lk"]}, "public config (no sign-in)")
+    r = call("POST", "/auth/register", json={"email": "someone@gmail.com", "full_name": "Out Sider"})
+    check(r.status_code == 400 and "@prime.lk" in r.json()["message"], "only company email domains can sign up")
+    r = call("POST", "/auth/register", json={"email": "Neela@Prime.lk", "full_name": "Neela New"})
+    check(r.status_code == 200, "sign-up step 1 emails a code")
+    code = latest_mail(data_dir, "neela@prime.lk", r"sign-up code is:\s+(\d{6})")
+    bad = "000000" if code != "000000" else "111111"
+    r = call("POST", "/auth/register/verify", json={"email": "neela@prime.lk", "code": bad, "password": "NeelaPass2026"})
+    check(r.status_code == 400, "wrong sign-up code rejected")
+    r = call("POST", "/auth/register/verify", json={"email": "neela@prime.lk", "code": code, "password": "weak"})
+    check(r.status_code == 400 and "8 characters" in r.json()["message"], "weak password rejected at sign-up")
+    r = call("POST", "/auth/register/verify", json={"email": "neela@prime.lk", "code": code, "password": "NeelaPass2026"})
+    check(r.status_code == 200 and r.json()["status"] == "pending_approval" and r.json()["tokens"] is None, "sign-up waits for approval")
+    r = call("POST", "/auth/login", json={"email": "neela@prime.lk", "password": "NeelaPass2026"})
+    check(r.status_code == 403 and "waiting" in r.json()["message"], "pending account cannot sign in yet")
+    notes = call("GET", "/notifications", admin).json()
+    check(any(n["kind"] == "user_signup" and "Neela New" in n["title"] for n in notes), "administrators notified of the sign-up")
+    neela = next(u for u in call("GET", "/users", admin).json() if u["email"] == "neela@prime.lk")
+    check(neela["pending_approval"] and neela["registered_via"] == "self", "admins see the pending sign-up")
+    check(all(u["email"] != "neela@prime.lk" for u in call("GET", "/users", kas).json()), "members don't see pending sign-ups")
+    check(call("POST", f"/users/{neela['id']}/approve", mgr).status_code == 403, "only administrators approve")
+    r = call("POST", f"/users/{neela['id']}/approve", admin)
+    check(r.status_code == 200 and not r.json()["pending_approval"] and r.json()["is_active"], "administrator approves")
+    check("approved" in latest_mail(data_dir, "neela@prime.lk", r"Subject: (.+)"), "approval email sent")
+    r = call("POST", "/auth/login", json={"email": "neela@prime.lk", "password": "NeelaPass2026"})
+    check(r.status_code == 200 and not r.json()["user"]["must_change_password"], "approved user signs in with own password")
+    neela_tok, neela_id = r.json()["access_token"], neela["id"]
+    check(any(x["kind"] == "main" for x in call("GET", "/conversations", neela_tok).json()), "approved user is in the main chat")
+    r = call("POST", "/auth/register", json={"email": "neela@prime.lk", "full_name": "Neela Again"})
+    check(r.status_code == 200 and "already have" in latest_mail(data_dir, "neela@prime.lk", r"Subject: (.+)"),
+          "existing email: same answer, 'you already have an account' email")
+    call("POST", "/auth/register", json={"email": "spam@prime.lk", "full_name": "Spam Bot"})
+    code = latest_mail(data_dir, "spam@prime.lk", r"sign-up code is:\s+(\d{6})")
+    call("POST", "/auth/register/verify", json={"email": "spam@prime.lk", "code": code, "password": "SpamPass2026"})
+    spam = next(u for u in call("GET", "/users", admin).json() if u["email"] == "spam@prime.lk")
+    check(call("POST", f"/users/{spam['id']}/reject", admin).status_code == 200, "administrator rejects a sign-up")
+    r = call("POST", "/auth/login", json={"email": "spam@prime.lk", "password": "SpamPass2026"})
+    check(r.status_code == 400, "rejected sign-up is removed")
+
+    print("Task permissions")
+    now = int(time.time() * 1000)
+    task = {"title": "Neela's task", "deadline": now + 86_400_000, "assignee_ids": [kas_id]}
+    me = call("GET", "/me", neela_tok).json()
+    check(not me["can_create_tasks"] and not me["can_delete_tasks"], "new members have no task authorities")
+    r = call("POST", "/tasks", neela_tok, json=task)
+    check(r.status_code == 403 and "permission" in r.json()["message"], "member without permission cannot create tasks")
+    check(call("PATCH", f"/users/{neela_id}", mgr, json={"can_create_tasks": True}).status_code == 403,
+          "managers cannot grant permissions")
+    r = call("PATCH", f"/users/{neela_id}", admin, json={"can_create_tasks": True})
+    check(r.json()["can_create_tasks"] and not r.json()["can_delete_tasks"], "administrator grants 'create tasks'")
+    r = call("POST", "/tasks", neela_tok, json=task)
+    check(r.status_code == 200 and not r.json()["can_delete"], "member creates a task; can't delete it yet")
+    tid = r.json()["id"]
+    check(call("DELETE", f"/tasks/{tid}", neela_tok).status_code == 403, "deleting needs the 'delete tasks' authority")
+    call("PATCH", f"/users/{neela_id}", admin, json={"can_delete_tasks": True})
+    check(call("GET", f"/tasks/{tid}", neela_tok).json()["can_delete"], "authority shows in task detail")
+    check(not call("GET", f"/tasks/{tid}", kas).json()["can_delete"], "assignee still cannot delete")
+    check(call("DELETE", f"/tasks/{tid}", neela_tok).status_code == 200, "member with authority deletes own task")
+    call("PATCH", f"/users/{neela_id}", admin, json={"can_create_tasks": False})
+    check(call("POST", "/tasks", neela_tok, json=task).status_code == 403, "revoked authority takes effect immediately")
+    r = call("PATCH", f"/users/{neela_id}", admin, json={"role": "manager"})
+    check(r.json()["can_create_tasks"] and r.json()["can_delete_tasks"], "promotion to Manager gives the Manager defaults")
+    check(call("PATCH", f"/users/{c['mgr_id']}", admin, json={"can_delete_tasks": False}).json()["can_delete_tasks"] is False,
+          "managers' authorities can be removed too")
+    t2 = call("POST", "/tasks", mgr, json=task).json()
+    check(call("DELETE", f"/tasks/{t2['id']}", mgr).status_code == 403, "manager without delete authority cannot delete")
+    check(call("DELETE", f"/tasks/{t2['id']}", admin).status_code == 200, "administrators can always delete")
+
+    print("Read receipts")
+    g = call("POST", "/conversations/group", mgr, json={"name": "Receipts", "member_ids": [kas_id, nim_id]}).json()
+    m = call("POST", f"/conversations/{g['id']}/messages", mgr, json={"body": "Please confirm"}).json()
+    r = call("GET", f"/messages/{m['id']}/receipts", mgr).json()
+    check(r["seen"] == [] and {u["id"] for u in r["not_seen"]} == {kas_id, nim_id}, "nobody has seen it yet")
+    time.sleep(0.05)
+    call("POST", f"/conversations/{g['id']}/read", kas)
+    r = call("GET", f"/messages/{m['id']}/receipts", mgr).json()
+    check([s["user"]["id"] for s in r["seen"]] == [kas_id] and r["seen"][0]["seen_at"] >= m["created_at"]
+          and [u["id"] for u in r["not_seen"]] == [nim_id], "seen by Kasun (with time), not yet by Nimal")
+    first = r["seen"][0]["seen_at"]
+    time.sleep(0.05)
+    call("POST", f"/conversations/{g['id']}/read", kas)
+    r = call("GET", f"/messages/{m['id']}/receipts", mgr).json()
+    check(r["seen"][0]["seen_at"] == first, "seen time is the first time, not the latest visit")
+    check(call("GET", f"/messages/{m['id']}/receipts", kas).status_code == 403, "only the sender sees who read it")
+    check(call("GET", f"/messages/{m['id']}/receipts", admin).status_code in (200, 404), "admins may check (if they can access the chat)")
+    d = call("GET", f"/conversations/{g['id']}", mgr).json()
+    check(all(x["joined_at"] > 0 for x in d["members"]), "members carry joined_at for 'seen by' counts")
+    call("POST", f"/conversations/{g['id']}/members", mgr, json={"user_ids": [neela_id]})
+    r = call("GET", f"/messages/{m['id']}/receipts", mgr).json()
+    check(all(u["id"] != neela_id for u in r["not_seen"]), "people added later aren't counted for older messages")
+
+
+def start_fake_fcm(data_dir):
+    """A stand-in for Google's token + FCM endpoints that records every push."""
+    import http.server
+    key = os.path.join(data_dir, "fcm-key.pem")
+    subprocess.run(["openssl", "genrsa", "-out", key, "2048"], check=True, capture_output=True)
+    sent = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("content-length", 0)))
+            if self.path == "/token":
+                out, code = {"access_token": "fake-access", "expires_in": 3600}, 200
+            else:
+                msg = json.loads(body)["message"]
+                sent.append(msg)
+                ok = self.headers.get("authorization") == "Bearer fake-access" and msg["token"] != "dead-token"
+                out, code = ({"name": "ok"}, 200) if ok else ({"error": {"status": "NOT_FOUND", "message": "UNREGISTERED"}}, 404)
+            data = json.dumps(out).encode()
+            self.send_response(code)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    account = os.path.join(data_dir, "service-account.json")
+    json.dump({"project_id": "prime-test", "client_email": "push@prime-test.iam.gserviceaccount.com",
+               "private_key": open(key).read(), "token_uri": base + "/token"}, open(account, "w"))
+    return {"account_file": account, "base": base, "sent": sent}
+
+
+def run_push_and_qr(c, fcm):
+    mgr, kas, nim = c["mgr"], c["kas"], c["nim"]
+    kas_id, nim_id = c["kas_id"], c["nim_id"]
+    sent = fcm["sent"]
+
+    def wait_push(pred, timeout=5):
+        end = time.time() + timeout
+        while time.time() < end:
+            hit = [m for m in sent if pred(m)]
+            if hit:
+                return hit[-1]
+            time.sleep(0.05)
+        return None
+
+    print("Mobile push (Firebase)")
+    call("POST", "/devices", kas, json={"platform": "android", "token": "kas-phone"})
+    call("POST", "/devices", nim, json={"platform": "android", "token": "dead-token"})
+    dm = call("POST", "/conversations/direct", mgr, json={"user_id": kas_id}).json()
+    call("POST", f"/conversations/{dm['id']}/mute", kas, json={"muted": False})  # muted in an earlier test
+    call("POST", f"/conversations/{dm['id']}/messages", mgr, json={"body": "Push test 1"})
+    m = wait_push(lambda m: m["token"] == "kas-phone" and m["notification"]["body"] == "Push test 1")
+    check(m is not None and m["notification"]["title"] == "Mala Manager" and m["data"]["conversation_id"] == dm["id"]
+          and m["android"]["notification"]["tag"] == dm["id"], "new message → push to the phone (title, chat, stacked per chat)")
+    phone = Live(kas + "&client=mobile")
+    call("POST", f"/conversations/{dm['id']}/messages", mgr, json={"body": "Push test 2"})
+    check(phone.wait_for(lambda e: e["type"] == "message_new" and e["message"]["body"] == "Push test 2") is not None, "open app gets it live")
+    time.sleep(0.7)
+    check(wait_push(lambda m: m["notification"]["body"] == "Push test 2", 0.5) is None, "no push while the app is open on the phone")
+    phone.ws.close()
+    time.sleep(0.3)
+    call("POST", f"/conversations/{dm['id']}/mute", kas, json={"muted": True})
+    call("POST", f"/conversations/{dm['id']}/messages", mgr, json={"body": "Push test 3"})
+    time.sleep(0.7)
+    check(wait_push(lambda m: m["notification"]["body"] == "Push test 3", 0.5) is None, "no push for muted chats")
+    call("POST", f"/conversations/{dm['id']}/mute", kas, json={"muted": False})
+    t = call("POST", "/tasks", mgr, json={"title": "Push task", "deadline": int(time.time() * 1000) + 86_400_000,
+                                         "assignee_ids": [kas_id, nim_id]}).json()
+    m = wait_push(lambda m: m["token"] == "kas-phone" and m["data"].get("task_id") == t["id"])
+    check(m is not None and m["data"]["kind"] == "task_assigned" and "Push task" in m["notification"]["title"], "task assigned → push with task link")
+    check(wait_push(lambda m: m["token"] == "dead-token") is not None, "push attempted to the second phone")
+    n_before = len([x for x in sent if x["token"] == "dead-token"])
+    call("POST", f"/tasks/{t['id']}/status", kas, json={"status": "ongoing"})
+    wait_push(lambda m: m["token"] == "kas-phone" and "Ongoing" in m["notification"]["title"], 2)
+    time.sleep(0.5)
+    check(len([x for x in sent if x["token"] == "dead-token"]) == n_before, "phone token rejected by Google is removed")
+
+    print("Sign in on a phone by QR")
+    desk = Live(kas)
+    check(call("POST", "/auth/qr", kas, json={"server": "ftp://x"}).status_code == 400, "QR needs an http(s) server address")
+    r = call("POST", "/auth/qr", kas, json={"server": "http://192.168.1.25:8080/"}).json()
+    check(r["url"].startswith("primeprojects24://login?server=http%3A%2F%2F192.168.1.25%3A8080&token=") and r["svg"].startswith("<?xml")
+          and r["expires_at"] - int(time.time() * 1000) > 100_000, "desktop gets a QR code (SVG) for the phone's server address")
+    token = r["url"].split("token=")[1]
+    check(call("POST", "/auth/qr/redeem", json={"token": "nope"}).status_code == 400, "unknown code rejected")
+    r2 = call("POST", "/auth/qr/redeem", json={"token": token})
+    check(r2.status_code == 200 and r2.json()["user"]["id"] == kas_id and r2.json()["refresh_token"], "phone signs in as the desktop user")
+    check(call("GET", "/me", r2.json()["access_token"]).json()["id"] == kas_id, "phone session works")
+    check(desk.wait_for(lambda e: e["type"] == "qr_login_used") is not None, "desktop is told the code was used")
+    check(call("POST", "/auth/qr/redeem", json={"token": token}).status_code == 400, "a code works only once")
+    old = call("POST", "/auth/qr", kas, json={"server": "http://192.168.1.25:8080"}).json()["url"].split("token=")[1]
+    call("POST", "/auth/qr", kas, json={"server": "http://192.168.1.25:8080"})
+    check(call("POST", "/auth/qr/redeem", json={"token": old}).status_code == 400, "showing a new code cancels the previous one")
+    r3 = call("POST", "/auth/refresh", json={"refresh_token": r2.json()["refresh_token"]})
+    check(r3.status_code == 200, "phone stays signed in (session renews itself)")
+
+
+def run_reports_limits_expiry(c, data_dir):
+    import sqlite3
+    import zipfile
+    import io
+    admin, mgr, kas, nim = c["admin"], c["mgr"], c["kas"], c["nim"]
+    kas_id, nim_id = c["kas_id"], c["nim_id"]
+
+    print("Reports")
+    check(call("GET", "/reports/tasks", kas).status_code == 403, "members can't run reports (REPORT_MIN_ROLE=manager)")
+    r = call("GET", "/reports/tasks", mgr).json()
+    check(r["scope"].startswith("Tasks you") and r["summary"]["total"] == len(r["tasks"]) > 0, "manager report covers their own tasks")
+    a = call("GET", "/reports/tasks", admin).json()
+    check(a["scope"] == "All tasks" and a["summary"]["total"] >= r["summary"]["total"], "administrator report covers all tasks")
+    s = a["summary"]
+    check(s["pending"] + s["ongoing"] + s["overdue"] + s["completed"] == s["total"]
+          and s["completed_on_time"] + s["completed_late"] == s["completed"], "summary adds up")
+    late = [t for t in a["tasks"] if t["overdue_reason"]]
+    check(late and late[0]["on_time"] is False and late[0]["days_late"] is not None, "completed-late tasks carry their overdue reason")
+    o = call("GET", "/reports/tasks?overdue_only=true", admin).json()
+    check(o["tasks"] and all(t["on_time"] is False for t in o["tasks"]), "filter: only overdue / late")
+    k = call("GET", f"/reports/tasks?user_id={kas_id}", admin).json()
+    check(all("Kasun Member" in t["assignees"] for t in k["tasks"]) and k["filters"]["Assigned to"] == "Kasun Member", "filter: assigned to a person")
+    p = {x["name"]: x for x in a["people"]}
+    check("Kasun Member" in p and p["Kasun Member"]["assigned"] >= 1, "per-person breakdown")
+    future = int(time.time() * 1000) + 400 * 86_400_000
+    check(call("GET", f"/reports/tasks?from={future}", admin).json()["summary"]["total"] == 0, "filter: deadline range")
+    x = call("GET", "/reports/tasks?format=xlsx", admin)
+    names = zipfile.ZipFile(io.BytesIO(x.content)).read("xl/workbook.xml").decode()
+    check(x.headers["content-type"].startswith("application/vnd.openxmlformats") and all(n in names for n in ["Summary", "Tasks", "People"])
+          and ".xlsx" in x.headers["content-disposition"], "Excel export with Summary / Tasks / People sheets")
+    cs = requests.get(f"{BASE}/reports/tasks?format=csv&token={mgr}", timeout=10)
+    check(cs.status_code == 200 and cs.text.lstrip("﻿").startswith("Title,Priority,Status"), "CSV export (also works with ?token= for downloads)")
+
+    print("Large files: warning and deletion")
+    live_mgr = Live(mgr)
+    g = call("POST", "/conversations/group", mgr, json={"name": "Big files", "member_ids": [kas_id]}).json()
+    f = upload(kas, "drone-video.mp4", b"\0" * (21 * 1024 * 1024)).json()
+    msg = call("POST", f"/conversations/{g['id']}/messages", kas, json={"attachment_ids": [f["id"]]}).json()
+    db = sqlite3.connect(os.path.join(data_dir, "prime.db"))
+    now = int(time.time() * 1000)
+    db.execute("UPDATE attachments SET expires_at = ? WHERE id = ?", (now + 3 * 86_400_000 - 60_000, f["id"]))
+    db.commit()
+    n = live_mgr.wait_for(lambda e: e["type"] == "notification_new" and e["notification"]["kind"] == "file_expiry", 8)
+    check(n is not None and "drone-video.mp4" in n["notification"]["title"] and "3 days" in n["notification"]["title"]
+          and n["notification"]["data"]["conversation_id"] == g["id"], "7 days before: chat members warned (in-app + push)")
+    check("will be deleted" in latest_mail(data_dir, "kasun@prime.lk", r"Subject: (.+)"), "uploader also warned by email")
+    time.sleep(2.5)
+    kinds = [x for x in call("GET", "/notifications", mgr).json() if x["kind"] == "file_expiry"]
+    check(len(kinds) == 1, "warned only once")
+    db.execute("UPDATE attachments SET expires_at = ? WHERE id = ?", (now - 1000, f["id"]))
+    db.commit()
+    db.close()
+    u = live_mgr.wait_for(lambda e: e["type"] == "message_updated" and e["message"]["id"] == msg["id"]
+                          and e["message"]["attachments"][0]["expired"], 8)
+    check(u is not None, "on day 30 the file is deleted and chats update live")
+    check(call("GET", f"/files/{f['id']}", mgr).status_code == 410, "deleted file can no longer be downloaded")
+    on_disk = [name for _, _, names in os.walk(os.path.join(data_dir, "files")) for name in names]
+    check(f["id"] not in on_disk and len(on_disk) > 0, "file removed from the server disk (others kept)")
+
+    print("Sign-in attempt limits")
+    for i in range(5):
+        r = call("POST", "/auth/login", json={"email": "nimal@prime.lk", "password": f"wrong{i}"})
+    check(r.status_code == 400, "first failures: normal error")
+    r = call("POST", "/auth/login", json={"email": "nimal@prime.lk", "password": "NimPass2027"})
+    check(r.status_code == 429 and "wait 15 minutes" in r.json()["message"], "after 5 failures even the right password must wait")
+    r = call("POST", "/auth/login", json={"email": "NIMAL@prime.lk ", "password": "NimPass2027"})
+    check(r.status_code == 429, "can't get around it with capitals or spaces")
+    check(call("POST", "/auth/login", json={"email": "mala@prime.lk", "password": "MgrPass2026"}).status_code == 200, "other people are not affected")
 
 
 if __name__ == "__main__":

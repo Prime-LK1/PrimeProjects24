@@ -1,5 +1,6 @@
 # Run from the repository root:
 #   cp .env.example .env   (then edit it)
+# For Docker Swarm use deploy/stack.yml (see docs/DEPLOYMENT.md).
 #   docker compose -f deploy/docker-compose.yml up -d --build
 services:
   server:
@@ -16,6 +17,8 @@ services:
 
   caddy:                          # HTTPS reverse proxy (automatic certificates)
     image: caddy:2
+    environment:
+      DOMAIN: ${DOMAIN:-projects.prime.lk}
     ports: ["80:80", "443:443"]
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
