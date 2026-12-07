@@ -54,7 +54,7 @@ fn parse_offset(s: &str) -> Option<i64> {
 fn var(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
-        .map(|v| v.trim().to_string())
+        .map(|v| unquote(v.trim()).trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
@@ -120,5 +120,30 @@ impl Config {
             utc_offset_minutes: parse_offset(&var_or("UTC_OFFSET", "+05:30"))
                 .context("UTC_OFFSET must look like +05:30")?,
         })
+    }
+}
+
+/// Removes one pair of matching surrounding quotes. Docker (`env_file:` in compose/stack files)
+/// passes `KEY="a b"` through with the quotes, unlike our own .env loader.
+pub(crate) fn unquote(v: &str) -> &str {
+    for q in ['"', '\''] {
+        if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
+            return &v[1..v.len() - 1];
+        }
+    }
+    v
+}
+
+#[cfg(test)]
+mod unquote_tests {
+    use super::unquote;
+
+    #[test]
+    fn strips_docker_quotes() {
+        assert_eq!(unquote("\"abcd efgh ijkl mnop\""), "abcd efgh ijkl mnop");
+        assert_eq!(unquote("'x y'"), "x y");
+        assert_eq!(unquote("PrimeProjects24 <a@b.lk>"), "PrimeProjects24 <a@b.lk>");
+        assert_eq!(unquote("\""), "\"");
+        assert_eq!(unquote("pa\"ss"), "pa\"ss");
     }
 }

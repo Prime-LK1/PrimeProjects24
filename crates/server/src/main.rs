@@ -98,6 +98,14 @@ async fn bootstrap(st: &AppState) -> Result<()> {
             .await?;
     }
 
+    // Names saved with Docker's literal quotes ("Prime Admin") by earlier versions: drop them.
+    sqlx::query(
+        "UPDATE users SET full_name = substr(full_name, 2, length(full_name) - 2) \
+         WHERE length(full_name) > 2 AND full_name LIKE '\"%\"'",
+    )
+    .execute(&st.db)
+    .await?;
+
     let (users,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
         .fetch_one(&st.db)
         .await?;
