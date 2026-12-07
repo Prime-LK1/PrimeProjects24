@@ -1,0 +1,7 @@
+# Replace with your server's domain name (DNS must point to this server).
+projects.prime.lk {
+    request_body {
+        max_size 110MB
+    }
+    reverse_proxy server:8080
+}
