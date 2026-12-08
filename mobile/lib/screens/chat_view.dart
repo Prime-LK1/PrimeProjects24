@@ -5,6 +5,8 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../widgets/mentions.dart';
+import '../widgets/link_text.dart';
 import '../api.dart';
 import '../app_state.dart';
 import '../live.dart';
@@ -24,6 +26,21 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen> {
   ConversationDetail? d;
+  Timer? _tick; // keeps "last seen 5 min ago" current
+
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
 
   Future<void> _toggleMute() async {
     final c = d!;
@@ -38,13 +55,21 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   Widget build(BuildContext context) {
     final c = d;
+    final s = context.watch<AppState>(); // presence changes redraw the header
+    final other = c?.kind == 'direct' && c?.otherUser != null ? s.userById(c!.otherUser!.id) : null;
+    final online = (c?.members ?? []).where((m) => !s.isMe(m.user.id) && (s.userById(m.user.id)?.online ?? false)).length;
     final sub = c == null
         ? ''
         : switch (c.kind) {
-            'direct' => 'Direct chat',
-            'main' => 'Everyone · ${c.memberCount} members',
-            'task' => 'Task chat',
-            _ => '${c.memberCount} members',
+            'direct' =>
+              other?.online == true
+                  ? 'Active now'
+                  : other?.lastSeenAt != null
+                  ? 'Last seen ${fmtLastSeen(other!.lastSeenAt!)}'
+                  : 'Direct chat',
+            'main' => 'Everyone · ${c.memberCount} members${online > 0 ? ' · $online online' : ''}',
+            'task' => 'Task chat${online > 0 ? ' · $online online' : ''}',
+            _ => '${c.memberCount} members${online > 0 ? ' · $online online' : ''}',
           };
     return Scaffold(
       appBar: AppBar(
@@ -53,7 +78,26 @@ class _ChatScreenState extends State<ChatScreen> {
           children: [
             if (c != null)
               c.kind == 'direct'
-                  ? Avatar(c.otherUser, size: 34)
+                  ? Stack(
+                      children: [
+                        Avatar(c.otherUser, size: 34),
+                        if (other?.online == true)
+                          Positioned(
+                            right: 0,
+                            bottom: 0,
+                            child: Container(
+                              key: const Key('online-dot'),
+                              width: 11,
+                              height: 11,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF31A24C),
+                                shape: BoxShape.circle,
+                                border: Border.all(color: Theme.of(context).appBarTheme.backgroundColor ?? Brand.maroon, width: 2),
+                              ),
+                            ),
+                          ),
+                      ],
+                    )
                   : Avatar(
                       null,
                       size: 34,
@@ -70,7 +114,15 @@ class _ChatScreenState extends State<ChatScreen> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(c?.name ?? 'Chat', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17)),
-                  if (sub.isNotEmpty) Text(sub, style: const TextStyle(fontSize: 12, color: Colors.white70)),
+                  if (sub.isNotEmpty)
+                    Text(
+                      sub,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: sub == 'Active now' ? const Color(0xFF9BE3AE) : Colors.white70,
+                        fontWeight: sub == 'Active now' ? FontWeight.w600 : null,
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -124,7 +176,10 @@ class _SeenRow extends _Row {
 class ChatView extends StatefulWidget {
   final String conversationId;
   final ValueChanged<ConversationDetail>? onDetail;
-  const ChatView({super.key, required this.conversationId, this.onDetail});
+
+  /// Who can be @mentioned (task page: assignees + viewers). Default: by chat type.
+  final List<UserRef> Function()? mentionPool;
+  const ChatView({super.key, required this.conversationId, this.onDetail, this.mentionPool});
   @override
   State<ChatView> createState() => _ChatViewState();
 }
@@ -135,6 +190,54 @@ class _ChatViewState extends State<ChatView> {
   List<Message> messages = [];
   bool loading = true, allLoaded = false, loadingOlder = false, sending = false;
   String? error, typing;
+  String? reactBarFor; // message whose emoji bar is open
+  Message? replyTo;
+  String? flashId; // message highlighted after tapping a quote
+  final _msgKeys = <String, GlobalKey>{};
+  final mentions = MentionTracker();
+  List<UserRef>? _taskPeople;
+
+  /// Who can be mentioned: group/direct → members; main → everyone; task → assignees + viewers.
+  List<UserRef> _mentionPool() {
+    List<UserRef> list;
+    if (widget.mentionPool != null) {
+      list = widget.mentionPool!();
+    } else if (d?.kind == 'main') {
+      list = app.activeUsers.map((u) => u.ref).toList();
+    } else if (d?.kind == 'task' && d?.taskId != null) {
+      if (_taskPeople == null) {
+        _taskPeople = [];
+        api
+            .get('/tasks/${d!.taskId}')
+            .then((j) {
+              final t = TaskDetail.fromJson(j);
+              _taskPeople = [...t.assignees, ...t.watchers];
+            })
+            .catchError((_) {});
+      }
+      list = _taskPeople!;
+    } else {
+      list = (d?.members ?? []).map((m) => m.user).toList();
+    }
+    return list.where((u) => !app.isMe(u.id)).toList();
+  }
+
+  void _jumpTo(String id) {
+    final ctx = _msgKeys[id]?.currentContext;
+    if (ctx == null) return toast(context, 'That message is further up — scroll up to load it');
+    Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 300), alignment: 0.5);
+    setState(() => flashId = id);
+    Future.delayed(const Duration(milliseconds: 1400), () {
+      if (mounted && flashId == id) setState(() => flashId = null);
+    });
+  }
+
+  String _quoteText(ReplyPreview q) {
+    if (q.deleted) return 'Message deleted';
+    final t = plainMentions(q.body);
+    return t.isNotEmpty ? t : '📎 ${q.attachment ?? 'File'}';
+  }
+
   final text = TextEditingController();
   final scroll = ScrollController();
   final uploads = <UploadItem>[];
@@ -280,14 +383,16 @@ class _ChatViewState extends State<ChatView> {
   }
 
   Future<void> _send() async {
-    final body = text.text.trim();
+    final body = mentions.encode(text.text).trim();
     if (uploads.any((u) => u.done == null && !u.failed)) return toast(context, 'Please wait for the uploads to finish', error: true);
     final ids = uploads.where((u) => u.done != null).map((u) => u.done!.id).toList();
     if (body.isEmpty && ids.isEmpty) return;
     setState(() => sending = true);
     final r = await guard(
       context,
-      () async => Message.fromJson(await api.post('/conversations/$id/messages', {'body': body, 'attachment_ids': ids})),
+      () async => Message.fromJson(
+        await api.post('/conversations/$id/messages', {'body': body, 'attachment_ids': ids, 'reply_to_id': replyTo?.id}),
+      ),
     );
     if (!mounted) return;
     setState(() {
@@ -295,6 +400,7 @@ class _ChatViewState extends State<ChatView> {
       if (r != null) {
         text.clear();
         uploads.clear();
+        replyTo = null;
         if (!messages.any((x) => x.id == r.id)) messages.add(r);
       }
     });
@@ -320,7 +426,7 @@ class _ChatViewState extends State<ChatView> {
     if (r == null || !mounted) return;
     final seen = (r['seen'] as List).map((e) => (UserRef.fromJson(e['user']), (e['seen_at'] as num).toInt())).toList();
     final notSeen = (r['not_seen'] as List).map((e) => UserRef.fromJson(e)).toList();
-    final preview = m.body.isNotEmpty ? m.body : '📎 ${m.attachments.map((a) => a.fileName).join(', ')}';
+    final preview = m.body.isNotEmpty ? plainMentions(m.body) : '📎 ${m.attachments.map((a) => a.fileName).join(', ')}';
     await showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -376,13 +482,14 @@ class _ChatViewState extends State<ChatView> {
 
   Future<void> _messageMenu(Message m) async {
     final mine = app.isMe(m.sender?.id);
-    if (m.deleted || m.isSystem || !(mine || app.canManageUsers)) return;
+    if (m.deleted || m.isSystem) return;
     final v = await showModalBottomSheet<String>(
       context: context,
       builder: (c) => SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            ListTile(leading: const Icon(Icons.reply), title: const Text('Reply'), onTap: () => Navigator.pop(c, 'reply')),
             if (mine)
               ListTile(
                 leading: const Icon(Icons.visibility_outlined),
@@ -390,16 +497,18 @@ class _ChatViewState extends State<ChatView> {
                 onTap: () => Navigator.pop(c, 'info'),
               ),
             if (mine) ListTile(leading: const Icon(Icons.edit_outlined), title: const Text('Edit'), onTap: () => Navigator.pop(c, 'edit')),
-            ListTile(
-              leading: const Icon(Icons.delete_outline, color: Brand.overdue),
-              title: const Text('Delete'),
-              onTap: () => Navigator.pop(c, 'delete'),
-            ),
+            if (mine || app.canManageUsers)
+              ListTile(
+                leading: const Icon(Icons.delete_outline, color: Brand.overdue),
+                title: const Text('Delete'),
+                onTap: () => Navigator.pop(c, 'delete'),
+              ),
           ],
         ),
       ),
     );
     if (!mounted || v == null) return;
+    if (v == 'reply') return setState(() => replyTo = m);
     if (v == 'info') return _messageInfo(m);
     if (v == 'delete') {
       if (await confirm(
@@ -413,15 +522,23 @@ class _ChatViewState extends State<ChatView> {
       }
       return;
     }
-    final c = TextEditingController(text: m.body);
+    final tracker = MentionTracker();
+    final c = TextEditingController(text: tracker.decode(m.body));
     final body = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Edit message'),
-        content: TextField(controller: c, autofocus: true, minLines: 1, maxLines: 6),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(controller: c, autofocus: true, minLines: 1, maxLines: 6),
+            const SizedBox(height: 6),
+            MentionSuggestions(controller: c, tracker: tracker, pool: _mentionPool, maxHeight: 160),
+          ],
+        ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: const Text('Save')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, tracker.encode(c.text)), child: const Text('Save')),
         ],
       ),
     );
@@ -474,6 +591,144 @@ class _ChatViewState extends State<ChatView> {
     );
   }
 
+  // ---------- reactions ----------
+  String? _myReaction(Message m) => m.reactions.where((r) => app.isMe(r.user.id)).firstOrNull?.emoji;
+
+  Future<void> _react(Message m, String emoji) async {
+    setState(() => reactBarFor = null);
+    final r = await guard(
+      context,
+      () => _myReaction(m) == emoji ? api.del('/messages/${m.id}/reaction') : api.put('/messages/${m.id}/reaction', {'emoji': emoji}),
+    );
+    if (r == null || !mounted) return;
+    final updated = Message.fromJson(r);
+    final i = messages.indexWhere((x) => x.id == m.id);
+    if (i >= 0) setState(() => messages[i] = updated);
+  }
+
+  Widget _reactBar(Message m) {
+    final mine = _myReaction(m);
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: cs.surface,
+        borderRadius: BorderRadius.circular(24),
+        border: Border.all(color: Theme.of(context).dividerColor),
+        boxShadow: const [BoxShadow(color: Color(0x22000000), blurRadius: 8, offset: Offset(0, 2))],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final (e, label) in reactionEmojis)
+            Semantics(
+              label: label,
+              button: true,
+              child: InkWell(
+                key: Key('react-$label'),
+                customBorder: const CircleBorder(),
+                onTap: () => _react(m, e),
+                child: Container(
+                  width: 42,
+                  height: 42,
+                  alignment: Alignment.center,
+                  decoration: e == mine
+                      ? BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(color: cs.primary, width: 2),
+                        )
+                      : null,
+                  child: Text(e, style: const TextStyle(fontSize: 24)),
+                ),
+              ),
+            ),
+          Container(width: 1, height: 26, margin: const EdgeInsets.symmetric(horizontal: 3), color: Theme.of(context).dividerColor),
+          IconButton(
+            key: const Key('reply-button'),
+            tooltip: 'Reply',
+            icon: const Icon(Icons.reply),
+            onPressed: () => setState(() {
+              reactBarFor = null;
+              replyTo = m;
+            }),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget? _reactionChips(Message m) {
+    if (m.reactions.isEmpty) return null;
+    final mine = _myReaction(m);
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 2),
+      child: Wrap(
+        spacing: 4,
+        runSpacing: 4,
+        children: [
+          for (final (e, label) in reactionEmojis)
+            if (m.reactions.any((r) => r.emoji == e))
+              GestureDetector(
+                key: Key('chip-$label'),
+                // tap my own → remove it; tap others' → see who reacted
+                onTap: () => e == mine ? _react(m, e) : _whoReacted(m),
+                onLongPress: () => _whoReacted(m),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: e == mine ? surface3(context) : cs.surface,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: e == mine ? cs.primary : Theme.of(context).dividerColor),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(e, style: const TextStyle(fontSize: 15)),
+                      if (m.reactions.where((r) => r.emoji == e).length > 1)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 3),
+                          child: Text('${m.reactions.where((r) => r.emoji == e).length}', style: const TextStyle(fontSize: 12)),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _whoReacted(Message m) => showModalBottomSheet(
+    context: context,
+    showDragHandle: true,
+    builder: (c) => SafeArea(
+      child: ListView(
+        shrinkWrap: true,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text('Reactions', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+          ),
+          for (final r in m.reactions)
+            ListTile(
+              leading: Avatar(r.user, size: 34),
+              title: Text(app.isMe(r.user.id) ? 'You' : r.user.fullName),
+              subtitle: app.isMe(r.user.id) ? const Text('Tap to remove') : null,
+              trailing: Text(r.emoji, style: const TextStyle(fontSize: 24)),
+              onTap: app.isMe(r.user.id)
+                  ? () {
+                      Navigator.pop(c);
+                      _react(m, r.emoji);
+                    }
+                  : null,
+            ),
+        ],
+      ),
+    ),
+  );
+
   Widget _bubble(Message m, bool cont) {
     if (m.isSystem) {
       return Center(
@@ -516,10 +771,15 @@ class _ChatViewState extends State<ChatView> {
     }
     final bubble = GestureDetector(
       onLongPress: () => _messageMenu(m),
+      onTap: m.deleted ? null : () => setState(() => reactBarFor = reactBarFor == m.id ? null : m.id),
       child: Container(
         constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.75),
         padding: const EdgeInsets.fromLTRB(11, 7, 11, 6),
-        decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(14)),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(14),
+          border: flashId == m.id ? Border.all(color: Theme.of(context).colorScheme.primary, width: 3) : null,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
@@ -529,13 +789,46 @@ class _ChatViewState extends State<ChatView> {
                 m.sender?.fullName ?? '',
                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: dark ? const Color(0xFFD98080) : Brand.maroon),
               ),
+            if (m.replyTo != null && !m.deleted)
+              GestureDetector(
+                key: Key('quote-${m.id}'),
+                onTap: () => _jumpTo(m.replyTo!.id),
+                child: Container(
+                  margin: const EdgeInsets.only(top: 2, bottom: 5),
+                  padding: const EdgeInsets.fromLTRB(8, 4, 8, 4),
+                  decoration: BoxDecoration(
+                    color: (mine ? Colors.white : Colors.black).withValues(alpha: mine ? 0.15 : 0.05),
+                    border: Border(left: BorderSide(color: mine ? Colors.white70 : Brand.maroon, width: 3)),
+                    borderRadius: const BorderRadius.horizontal(right: Radius.circular(6)),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        m.replyTo!.sender == null ? '' : (app.isMe(m.replyTo!.sender!.id) ? 'You' : m.replyTo!.sender!.fullName),
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: fg),
+                      ),
+                      Text(
+                        _quoteText(m.replyTo!),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12.5, color: fg?.withValues(alpha: 0.85) ?? muted(context)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             if (m.deleted)
               Text(
                 'This message was deleted',
                 style: TextStyle(fontStyle: FontStyle.italic, color: fg?.withValues(alpha: 0.8) ?? muted(context)),
               )
             else if (m.body.isNotEmpty)
-              Text(m.body, style: TextStyle(color: fg, fontSize: 15, height: 1.3)),
+              LinkText(
+                m.body,
+                style: TextStyle(color: fg, fontSize: 15, height: 1.3),
+                mentionColor: mine ? Colors.white : null,
+              ),
             if (!m.deleted)
               for (final a in m.attachments)
                 Padding(
@@ -565,6 +858,7 @@ class _ChatViewState extends State<ChatView> {
       ),
     );
     return Padding(
+      key: _msgKeys.putIfAbsent(m.id, GlobalKey.new),
       padding: EdgeInsets.only(top: cont ? 2 : 8),
       child: Row(
         mainAxisAlignment: mine ? MainAxisAlignment.end : MainAxisAlignment.start,
@@ -572,7 +866,13 @@ class _ChatViewState extends State<ChatView> {
         children: [
           if (!mine) Opacity(opacity: cont ? 0 : 1, child: Avatar(m.sender, size: 26)),
           if (!mine) const SizedBox(width: 6),
-          Flexible(child: bubble),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: mine ? CrossAxisAlignment.end : CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [if (reactBarFor == m.id && !m.deleted) _reactBar(m), bubble, if (!m.deleted) ?_reactionChips(m)],
+            ),
+          ),
         ],
       ),
     );
@@ -648,6 +948,45 @@ class _ChatViewState extends State<ChatView> {
                         ],
                       ),
                     ),
+                  if (replyTo != null)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 6),
+                      padding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
+                      decoration: BoxDecoration(
+                        color: surface3(context),
+                        border: const Border(left: BorderSide(color: Brand.maroon, width: 3)),
+                        borderRadius: const BorderRadius.horizontal(right: Radius.circular(8)),
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Replying to ${app.isMe(replyTo!.sender?.id) ? 'yourself' : replyTo!.sender?.fullName ?? ''}',
+                                  style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                                ),
+                                Text(
+                                  replyTo!.body.isNotEmpty
+                                      ? plainMentions(replyTo!.body)
+                                      : '📎 ${replyTo!.attachments.firstOrNull?.fileName ?? 'File'}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 12.5, color: muted(context)),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'Cancel reply',
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () => setState(() => replyTo = null),
+                          ),
+                        ],
+                      ),
+                    ),
+                  MentionSuggestions(controller: text, tracker: mentions, pool: _mentionPool),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [

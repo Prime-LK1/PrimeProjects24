@@ -1,9 +1,10 @@
 // Settings: profile, password, theme, notifications, start with computer, sign out.
 
-import { session, patch, post, changePassword, loadMe, bus } from "../api.js";
-import { h, clear, avatar, ROLE_LABEL, toast, toastError, modal } from "../ui.js";
+import { APP_VERSION, APP_BUILD } from "../config.js";
+import { session, patch, post, changePassword, loadMe, bus, setAvatar } from "../api.js";
+import { h, clear, avatar, ROLE_LABEL, toast, toastError, modal, refreshAvatars } from "../ui.js";
 import { prefs, autostart, isDesktop } from "../desktop.js";
-import { signOut, state } from "../app.js";
+import { signOut, state, loadUsers } from "../app.js";
 
 export function applyTheme(choice) {
   localStorage.setItem("pp24.theme", choice);
@@ -34,9 +35,28 @@ export function mount(main) {
   } });
   if (isDesktop) autostart().then((v) => (autoBox.checked = v)).catch(() => {});
 
+  // profile picture: any image; the server crops the centre square
+  const photoInput = h("input", { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,image/bmp", style: { display: "none" },
+    onchange: (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) savePhoto(f); } });
+  async function savePhoto(file) {
+    try {
+      const me = await setAvatar(file);
+      session.user = { ...session.user, avatar_version: me.avatar_version };
+      await loadUsers().catch(() => {});
+      refreshAvatars();
+      toast(file ? "Profile photo updated" : "Profile photo removed");
+      clear(main);
+      mount(main);
+    } catch (e) { toastError(e); }
+  }
+  main.append(photoInput);
   main.append(h("div.page-head", h("h1.grow", "Settings")), h("div.scroll.grow", h("div.settings",
     h("div.card.col", { style: { gap: "14px" } },
-      h("div.row", avatar(u, "lg"), h("div", h("h2", u.full_name), h("div.small.muted", `${u.email} · ${ROLE_LABEL[u.role]}`))),
+      h("div.row", { style: { gap: "16px" } }, avatar(u, "xl"),
+        h("div.col", { style: { gap: "6px" } }, h("h2", u.full_name), h("div.small.muted", `${u.email} · ${ROLE_LABEL[u.role]}`),
+          h("div.row", { style: { gap: "6px" } },
+            h("button.btn.sm", { onclick: () => photoInput.click() }, u.avatar_version ? "Change photo" : "Add photo"),
+            u.avatar_version ? h("button.btn.sm.ghost", { onclick: () => savePhoto(null) }, "Remove photo") : null))),
       h("label.field", "Display name", name),
       h("div", h("button.btn", { onclick: async () => {
         try { await patch(`/users/${u.id}`, { full_name: name.value }); await loadMe(); toast("Name updated"); } catch (e) { toastError(e); }
@@ -61,7 +81,8 @@ export function mount(main) {
         catch (e) { toastError(e); }
       } }, "Change password"))),
     h("div.card.row",
-      h("div.grow", h("h3", "Server"), h("div.small.muted", session.server)),
+      h("div.grow", h("h3", "PrimeProjects24"),
+        h("div.small.muted", APP_BUILD ? `Version ${APP_VERSION} (build ${APP_BUILD})` : "Development build")),
       h("button.btn.danger", { onclick: signOut }, "Sign out")))));
 }
 

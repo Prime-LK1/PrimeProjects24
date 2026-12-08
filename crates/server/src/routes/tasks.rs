@@ -76,6 +76,34 @@ async fn load_task(db: &SqlitePool, id: &str) -> AppResult<TaskRow> {
     .ok_or(AppError::NotFound("Task"))
 }
 
+/// "X mentioned you in task …": people newly @mentioned in the description who are its
+/// assignees or viewers (others can't open the task).
+async fn notify_description_mentions(st: &AppState, me: &AuthUser, task_id: &str, title: &str, old: &str, new: &str) -> AppResult<()> {
+    let before = mention_ids(old);
+    let mut people = user_ids(&st.db, "task_assignees", task_id).await?;
+    people.extend(user_ids(&st.db, "task_watchers", task_id).await?);
+    let targets: Vec<String> = mention_ids(new)
+        .into_iter()
+        .filter(|id| !before.contains(id) && id != &me.id && people.contains(id))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    notify_users(
+        st,
+        targets,
+        Some(&me.id),
+        &Notification {
+            kind: "mention",
+            title: format!("{} mentioned you in the task \"{title}\"", me.full_name),
+            body: plain_text(new).chars().take(200).collect(),
+            data: task_data(task_id),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 async fn user_ids(db: &SqlitePool, table: &str, task_id: &str) -> AppResult<Vec<String>> {
     // `table` is always one of two constants below, never user input.
     let rows: Vec<(String,)> =
@@ -522,6 +550,7 @@ async fn create_task(
         },
     )
     .await?;
+    notify_description_mentions(&st, &me, &task_id, &title, "", &description).await?;
 
     Ok(Json(build_detail(&st, &me, &task_id).await?))
 }
@@ -779,6 +808,9 @@ async fn update_task(
             },
         )
         .await?;
+    }
+    if description != t.description {
+        notify_description_mentions(&st, &me, &id, &title, &t.description, &description).await?;
     }
     Ok(Json(build_detail(&st, &me, &id).await?))
 }
@@ -1111,6 +1143,7 @@ async fn attach_files(
         "",
         &req.attachment_ids,
         Some(&id),
+        None,
     )
     .await?;
     sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")

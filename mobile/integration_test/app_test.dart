@@ -1,5 +1,6 @@
 // Drives the real app (phone-sized window) against a running server with demo data.
 // Run through tests/mobile_ui_test.py, which starts the server and seeds the data.
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -8,6 +9,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:prime_mobile/api.dart';
 import 'package:prime_mobile/app_state.dart';
 import 'package:prime_mobile/main.dart';
 import 'package:provider/provider.dart';
@@ -147,6 +149,19 @@ void main() {
     await settle(tester);
     debugPrint('ok  create task with assignee');
 
+    // ---------- a newer app build is published → update banner, "Later" hides it ----------
+    expect(find.textContaining('is available'), findsNothing);
+    await Dio().post(
+      '$server/api/app-version',
+      data: {'build': 6, 'version': '1.0.6', 'download_url': 'https://github.com/Prime-LK1/PrimeProjects24#downloads'},
+      options: Options(headers: {'Authorization': 'Bearer mobile-release-token'}),
+    );
+    await waitFor(tester, find.text('Version 1.0.6 is available'));
+    await shot('m06b-update-banner');
+    await tapText(tester, 'Later');
+    expect(find.text('Version 1.0.6 is available'), findsNothing);
+    debugPrint('ok  update banner for a newer build');
+
     // ---------- chats: live message, reply, seen ticks, message info ----------
     await tester.tap(find.text('Chats'));
     await waitFor(tester, find.text('Kasun Silva'));
@@ -159,6 +174,13 @@ void main() {
     await shot('m07-chats');
     await tapText(tester, 'Kasun Silva');
     await waitFor(tester, find.textContaining('Sent you the draft'));
+    // online status in the header: Kasun opens an app → "Active now"; closes it → "Last seen just now"
+    final kasWs = await WebSocket.connect('${server.replaceFirst('http', 'ws')}/api/ws?token=$kasToken');
+    await waitFor(tester, find.text('Active now'));
+    expect(find.byKey(const Key('online-dot')), findsOneWidget);
+    await shot('m07b-active-now');
+    await kasWs.close();
+    await waitFor(tester, find.text('Last seen just now'));
     await type(tester, 'Write a message…', 'Thanks Kasun, reviewing now.');
     await tester.tap(find.byTooltip('Send'));
     await waitFor(tester, find.text('Thanks Kasun, reviewing now.'));
@@ -179,18 +201,88 @@ void main() {
     await shot('m09-message-info');
     await tester.tapAt(const Offset(200, 60));
     await settle(tester);
+
+    // reactions: tap a message → emoji bar; react; others' reaction live; who reacted; remove mine
+    await tester.tap(find.text('Sent you the draft just now.'));
+    await settle(tester);
+    await tester.tap(find.byKey(const Key('react-Like')));
+    await waitFor(tester, find.byKey(const Key('chip-Like')));
+    final msgs =
+        (await dio.get('/conversations/$dmId/messages', options: Options(headers: {'Authorization': 'Bearer $kasToken'}))).data as List;
+    final mineId = msgs.firstWhere((m) => (m['body'] as String).contains('reviewing now'))['id'];
+    await dio.put(
+      '/messages/$mineId/reaction',
+      data: {'emoji': '😂'},
+      options: Options(headers: {'Authorization': 'Bearer $kasToken'}),
+    );
+    await waitFor(tester, find.byKey(const Key('chip-Haha')));
+    await shot('m09b-reactions');
+    await tester.tap(find.byKey(const Key('chip-Haha')));
+    await waitFor(tester, find.text('Reactions'));
+    expect(find.text('Kasun Silva'), findsWidgets);
+    await tester.tapAt(const Offset(200, 60));
+    await settle(tester);
+    await tester.tap(find.byKey(const Key('chip-Like')));
+    await settle(tester, 800);
+    expect(find.byKey(const Key('chip-Like')), findsNothing);
+
+    // reply + @mention: tap a message → Reply; type @Kas → pick from the list; send
+    await tester.tap(find.text('Sent you the draft just now.'));
+    await settle(tester);
+    await tester.tap(find.byKey(const Key('reply-button')));
+    await waitFor(tester, find.text('Replying to Kasun Silva'));
+    final field = find.widgetWithText(TextField, 'Write a message…');
+    await type(tester, 'Write a message…', 'Will check, @Kas');
+    await waitFor(tester, find.byKey(const Key('mention-Kasun Silva')));
+    await tester.tap(find.byKey(const Key('mention-Kasun Silva')));
+    await settle(tester);
+    expect(tester.widget<TextField>(field).controller!.text, 'Will check, @Kasun Silva ');
+    tester.widget<TextField>(field).controller!.text = 'Will check, @Kasun Silva thanks';
+    await tester.pump();
+    await tester.tap(find.byTooltip('Send'));
+    await waitFor(tester, find.text('Will check, @Kasun Silva thanks', findRichText: true));
+    expect(find.text('Replying to Kasun Silva'), findsNothing);
+    final sent =
+        ((await dio.get('/conversations/$dmId/messages', options: Options(headers: {'Authorization': 'Bearer $kasToken'}))).data as List)
+            .last;
+    expect(sent['body'], contains('@[Kasun Silva]('));
+    expect(sent['reply_to']['body'], 'Sent you the draft just now.');
+    await shot('m09c-reply-mention');
+    // tapping the mention opens the profile sheet
+    final rich = find.text('Will check, @Kasun Silva thanks', findRichText: true);
+    final box = tester.getRect(rich);
+    await tester.tapAt(Offset(box.left + box.width * 0.55, box.center.dy));
+    await waitFor(tester, find.text('kasun@prime.lk'));
+    await shot('m09d-profile');
+    expect(find.text('Message'), findsWidgets);
+    await tester.tapAt(const Offset(200, 60));
+    await settle(tester);
     await back(tester);
     await settle(tester);
-    debugPrint('ok  live chat, reply, seen ticks, message info');
+    debugPrint('ok  live chat, seen ticks, message info, reactions, reply + mention, profile');
 
     // ---------- users, alerts, dark theme ----------
     await tester.tap(find.text('Users'));
     await waitFor(tester, find.text('Kasun Silva'));
+    // Kasun has a profile picture (seeded): it shows instead of his initials
+    final photo = find.byWidgetPredicate((w) => w is CircleAvatar && w.backgroundImage is MemoryImage);
+    await waitFor(tester, photo);
     await shot('m10-users');
     await tester.tap(find.text('Alerts'));
     await waitFor(tester, find.text('Notifications'));
     await tester.tap(find.text('Settings'));
     await waitFor(tester, find.text('APPEARANCE'));
+    // my own photo (the picker can't run in a test, so upload through the same call the sheet uses)
+    final st = tester.element(find.byType(Scaffold).first).read<AppState>();
+    expect(st.user!.avatarVersion, isNull);
+    await api.setAvatar(
+      'me.png',
+      base64Decode('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGM4YWNDEmIY1TCqYfhqAACrxkAQIqaBzAAAAABJRU5ErkJggg=='),
+    );
+    await st.reloadMe();
+    await settle(tester, 800);
+    expect(st.user!.avatarVersion, isNotNull);
+    expect(find.descendant(of: find.byKey(const Key('change-photo')), matching: photo), findsOneWidget);
     await tester.tap(find.text('Dark'));
     await settle(tester, 800);
     await shot('m11-settings-dark');

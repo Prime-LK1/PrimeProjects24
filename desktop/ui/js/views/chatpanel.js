@@ -1,8 +1,9 @@
 // One conversation on screen: messages, files, typing, read receipts, composer.
 // Used by the Chats page and inside each task.
 
-import { session, get, post, patch, del, upload, fileUrl, bus } from "../api.js";
-import { h, clear, icon, avatar, fmtTime, fmtDay, fmtSize, fmtRelative, fmtDateTime, toastError, modal, confirmBox, debounce } from "../ui.js";
+import { session, get, post, patch, put, del, upload, fileUrl, bus } from "../api.js";
+import { h, clear, icon, avatar, fmtLastSeen, fmtTime, fmtDay, fmtSize, fmtRelative, fmtDateTime, toast, toastError, modal, confirmBox, debounce, richText } from "../ui.js";
+import { attachMentions, plainMentions } from "./mentions.js";
 import { sendLive } from "../live.js";
 import { download, windowFocused } from "../desktop.js";
 import { state, isMe, can, loadConvs, activeUsers, updateBadges } from "../app.js";
@@ -13,6 +14,8 @@ const PAGE = 50;
 /** Returns { el, destroy }. opts.header=false hides the header (task page has its own). */
 export function chatPanel(convId, opts = {}) {
   const messagesEl = h("div.messages");
+  messagesEl.addEventListener("click", () => closeReactBar());
+  messagesEl.addEventListener("keydown", (e) => { if (e.key === "Escape") closeReactBar(); });
   const typingEl = h("div.typing");
   const headEl = h("div.chat-head");
   const el = h("div.chat", opts.header === false ? null : headEl, messagesEl, typingEl);
@@ -31,11 +34,53 @@ export function chatPanel(convId, opts = {}) {
   const text = h("textarea.textarea", { placeholder: "Write a message…", title: "Enter to send · Shift+Enter for a new line", rows: 1 });
   const fileInput = h("input", { type: "file", multiple: true, style: { display: "none" } });
   const sendBtn = h("button.btn.primary.icon", { title: "Send" }, icon("send"));
-  const composer = h("div.composer", pendingEl,
+  const replyEl = h("div.reply-banner.hidden");
+  const composer = h("div.composer", pendingEl, replyEl,
     h("div.row", { style: { alignItems: "flex-end" } },
       h("button.btn.icon", { title: "Attach files (max 100 MB each)", onclick: () => fileInput.click() }, icon("clip")),
       text, sendBtn, fileInput));
   el.append(composer);
+
+  // ---------- @mentions: who can be mentioned here ----------
+  let taskPeople = null;
+  function mentionPool() {
+    const full = (u) => state.usersById.get(u.id) || u;
+    let list;
+    if (opts.mentionPool) list = opts.mentionPool();                       // task page: assignees + viewers
+    else if (detail?.summary?.kind === "main") list = activeUsers();       // main chat: everyone
+    else if (detail?.summary?.kind === "task") {                           // task chat opened from Chats
+      if (!taskPeople) {
+        taskPeople = [];
+        get(`/tasks/${detail.summary.task_id}`).then((t) => { taskPeople = [...t.assignees, ...t.watchers]; }).catch(() => {});
+      }
+      list = taskPeople;
+    } else list = (detail?.members || []).map((m) => m.user);              // group / direct: members
+    return list.map(full).filter((u) => !isMe(u.id));
+  }
+  const mentions = attachMentions(text, mentionPool);
+
+  // ---------- reply ----------
+  let replyTo = null;
+  function quoteText(q) {
+    if (q.deleted) return "Message deleted";
+    return plainMentions(q.body) || (q.attachment ? "📎 " + q.attachment : "📎 File");
+  }
+  function startReply(m) {
+    replyTo = m;
+    clear(replyEl, h("div.grow",
+      h("div.small", { style: { fontWeight: 600 } }, "Replying to " + (isMe(m.sender?.id) ? "yourself" : m.sender?.full_name || "")),
+      h("div.small.muted.ellipsis", quoteText({ body: m.body, attachment: m.attachments[0]?.file_name, deleted: m.deleted }))),
+      h("button.btn.ghost.sm.icon", { title: "Cancel reply", onclick: cancelReply }, "✕"));
+    replyEl.classList.remove("hidden");
+    text.focus();
+  }
+  function cancelReply() { replyTo = null; replyEl.classList.add("hidden"); clear(replyEl); }
+  function jumpTo(id) {
+    const n = nodes.get(id);
+    if (!n) return toast("That message is further up — use “Load older messages”");
+    n.scrollIntoView({ block: "center", behavior: "smooth" });
+    n.classList.remove("flash"); void n.offsetWidth; n.classList.add("flash");
+  }
 
   let lastTyping = 0;
   text.addEventListener("input", () => {
@@ -44,6 +89,8 @@ export function chatPanel(convId, opts = {}) {
     if (Date.now() - lastTyping > 3000) { lastTyping = Date.now(); sendLive({ type: "typing", conversation_id: convId }); }
   });
   text.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && replyTo) { cancelReply(); return; }
+    if (mentions.isOpen()) return;
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
   sendBtn.onclick = send;
@@ -58,27 +105,45 @@ export function chatPanel(convId, opts = {}) {
   function addFiles(files) {
     for (const file of files) {
       const bar = h("div");
+      const status = h("span.up-status", "Uploading 0%");
+      const progress = h("div.progress", bar);
       const p = { file, att: null, failed: false };
       p.el = h("div.pending-file",
-        h("div.row", h("span.grow.ellipsis", file.name), h("button.btn.ghost.sm.icon", { title: "Remove", onclick: () => { pending.splice(pending.indexOf(p), 1); p.el.remove(); } }, "✕")),
-        h("div.small.muted", fmtSize(file.size)), h("div.progress", bar));
+        h("div.row", h("span.grow.ellipsis", { title: file.name }, file.name), h("button.btn.ghost.sm.icon", { title: "Remove", onclick: () => { pending.splice(pending.indexOf(p), 1); p.el.remove(); } }, "✕")),
+        h("div.small.up-meta", h("span.muted", fmtSize(file.size)), " · ", status), progress);
       pending.push(p);
       pendingEl.append(p.el);
-      upload(file, (f) => (bar.style.width = Math.round(f * 100) + "%"))
-        .then((att) => { p.att = att; bar.style.width = "100%"; })
-        .catch((e) => { p.failed = true; p.el.style.borderColor = "var(--st-overdue)"; toastError(e); });
+      upload(file, (f) => {
+        bar.style.width = Math.round(f * 100) + "%";
+        status.textContent = f < 1 ? `Uploading ${Math.round(f * 100)}%` : "Finishing…";
+      })
+        .then((att) => {
+          p.att = att;
+          p.el.classList.add("done");
+          status.textContent = "✓ Uploaded"; status.title = "Ready to send";
+          progress.remove();
+        })
+        .catch((e) => {
+          p.failed = true;
+          p.el.classList.add("failed");
+          status.textContent = "Failed — " + (e.message || "upload error");
+          status.title = e.message || "";
+          progress.remove();
+          toastError(e);
+        });
     }
   }
 
   async function send() {
-    const body = text.value.trim();
+    const body = mentions.encode().trim();
     if (pending.some((p) => !p.att && !p.failed)) return toastError("Please wait for the uploads to finish");
     const ids = pending.filter((p) => p.att).map((p) => p.att.id);
     if (!body && !ids.length) return;
     sendBtn.disabled = true;
     try {
-      const m = await post(`/conversations/${convId}/messages`, { body, attachment_ids: ids });
-      text.value = "";
+      const m = await post(`/conversations/${convId}/messages`, { body, attachment_ids: ids, reply_to_id: replyTo?.id || null });
+      mentions.setText("");
+      cancelReply();
       text.style.height = "38px";
       pending.length = 0;
       clear(pendingEl);
@@ -107,6 +172,63 @@ export function chatPanel(convId, opts = {}) {
       a.expired ? null : h("button.btn.ghost.sm.icon", { title: "Download", style: mine ? { color: "#fff" } : null, onclick: () => download(a) }, icon("download", 16)));
   }
 
+  // ---------- reactions ----------
+  const REACTIONS = [["👍", "Like"], ["😂", "Haha"], ["🤔", "Question"], ["🤦\u200d♂\ufe0f", "Oh no"]];
+  const myReaction = (m) => (m.reactions || []).find((r) => isMe(r.user.id))?.emoji;
+
+  async function react(m, emoji) {
+    closeReactBar();
+    try {
+      const updated = myReaction(m) === emoji ? await del(`/messages/${m.id}/reaction`) : await put(`/messages/${m.id}/reaction`, { emoji });
+      const i = messages.findIndex((x) => x.id === m.id);
+      if (i >= 0) { messages[i] = updated; renderAll(true); }
+    } catch (e) { toastError(e); }
+  }
+
+  // The bar stays open across re-renders (live updates redraw the list).
+  let barFor = null;
+  function closeReactBar() {
+    barFor = null;
+    messagesEl.querySelectorAll(".react-bar").forEach((b) => b.remove());
+  }
+  function reactBar(m, animate) {
+    const mine = myReaction(m);
+    return h("div.react-bar", { class: animate ? "anim" : "" }, REACTIONS.map(([e, label]) =>
+      h("button", { class: e === mine ? "on" : "", title: e === mine ? `${label} — click to remove` : label,
+        onclick: (ev) => { ev.stopPropagation(); react(m, e); } }, e)),
+      h("span.sep"),
+      h("button.reply", { title: "Reply", onclick: (ev) => { ev.stopPropagation(); closeReactBar(); startReply(m); } }, icon("reply", 18)));
+  }
+  function toggleReactBar(m, wrap) {
+    const wasOpen = barFor === m.id;
+    closeReactBar();
+    if (wasOpen) return;
+    barFor = m.id;
+    wrap.append(reactBar(m, true));
+  }
+
+  function reactionChips(m) {
+    const list = m.reactions || [];
+    if (!list.length) return null;
+    const mine = myReaction(m);
+    return h("div.reacts", REACTIONS.filter(([e]) => list.some((r) => r.emoji === e)).map(([e, label]) => {
+      const who = list.filter((r) => r.emoji === e).map((r) => (isMe(r.user.id) ? "You" : r.user.full_name));
+      return h("button.react-chip", {
+        class: e === mine ? "mine" : "",
+        title: `${label}: ${who.join(", ")}` + (e === mine ? " — click to remove yours" : ""),
+        onclick: (ev) => { ev.stopPropagation(); if (e === mine) react(m, e); else whoReacted(m); },
+      }, h("span.e", e), who.length > 1 ? h("span.n", String(who.length)) : null);
+    }));
+  }
+
+  function whoReacted(m) {
+    const list = m.reactions || [];
+    modal("Reactions", h("div.col", { style: { gap: "6px" } },
+      list.map((r) => h("div.row", avatar(r.user, "sm"), h("span.grow", isMe(r.user.id) ? "You" : r.user.full_name),
+        h("span", { style: { fontSize: "20px" }, title: REACTIONS.find(([e]) => e === r.emoji)?.[1] }, r.emoji)))),
+      [{ label: "Close" }], { width: 360 });
+  }
+
   function messageNode(m, prev) {
     if (m.kind === "system") return h("div.sys", m.body);
     const mine = isMe(m.sender?.id);
@@ -114,16 +236,30 @@ export function chatPanel(convId, opts = {}) {
       && fmtDay(prev.created_at) === fmtDay(m.created_at);
     const bubble = h("div.bubble", { class: m.deleted ? "deleted" : "" },
       !mine && !cont && detail?.summary?.kind !== "direct" ? h("div.who", m.sender?.full_name) : null,
-      m.deleted ? h("span.body", "This message was deleted") : m.body ? h("span.body", m.body) : null,
+      m.reply_to && !m.deleted ? h("div.quote", { title: "Go to the original message", onclick: (ev) => { ev.stopPropagation(); jumpTo(m.reply_to.id); } },
+        h("div.qwho", m.reply_to.sender ? (isMe(m.reply_to.sender.id) ? "You" : m.reply_to.sender.full_name) : ""),
+        h("div.qtext", quoteText(m.reply_to))) : null,
+      m.deleted ? h("span.body", "This message was deleted") : m.body ? h("span.body", richText(m.body)) : null,
       !m.deleted && m.attachments.length ? h("div.files", m.attachments.map((a) => fileView(a, mine))) : null,
       h("span.time", { class: !m.deleted && m.attachments.length ? "below" : "" }, (m.edited_at && !m.deleted ? "edited · " : "") + fmtTime(m.created_at),
         mine && !m.deleted ? ticks(m) : null));
     const canDelete = !m.deleted && (mine || can.manageUsers());
-    const actions = !m.deleted && (mine || canDelete) ? h("div.msg-actions",
+    const actions = !m.deleted ? h("div.msg-actions",
+      h("button.btn.ghost.sm.icon", { title: "Reply", onclick: () => startReply(m) }, icon("reply", 14)),
       mine ? h("button.btn.ghost.sm.icon", { title: "Seen by…", onclick: () => messageInfo(m) }, icon("eye", 14)) : null,
       mine ? h("button.btn.ghost.sm.icon", { title: "Edit", onclick: () => editMessage(m) }, icon("edit", 14)) : null,
       canDelete ? h("button.btn.ghost.sm.icon", { title: "Delete", onclick: () => deleteMessage(m) }, icon("trash", 14)) : null) : null;
-    return h("div.msg", { class: (mine ? "mine " : "") + (cont ? "cont" : "") }, mine ? null : avatar(m.sender, "sm"), bubble, actions);
+    const wrap = h("div.bubble-wrap", bubble, m.deleted ? null : reactionChips(m), !m.deleted && barFor === m.id ? reactBar(m) : null);
+    if (!m.deleted) {
+      bubble.classList.add("reactable");
+      bubble.addEventListener("click", (ev) => {
+        // not when clicking a link, file, image or button, or after selecting text
+        if (ev.target.closest("a, button, img, .file") || String(window.getSelection?.() || "").trim()) return;
+        ev.stopPropagation();
+        toggleReactBar(m, wrap);
+      });
+    }
+    return h("div.msg", { class: (mine ? "mine " : "") + (cont ? "cont" : "") }, mine ? null : avatar(m.sender, "sm"), wrap, actions);
   }
 
   function renderAll(keepScroll) {
@@ -186,7 +322,8 @@ export function chatPanel(convId, opts = {}) {
     } catch (e) {
       return toastError(e);
     }
-    const preview = m.body ? (m.body.length > 120 ? m.body.slice(0, 120) + "…" : m.body) : "📎 " + m.attachments.map((a) => a.file_name).join(", ");
+    const pm = plainMentions(m.body);
+    const preview = pm ? (pm.length > 120 ? pm.slice(0, 120) + "…" : pm) : "📎 " + m.attachments.map((a) => a.file_name).join(", ");
     await modal("Message info", h("div.col", { style: { gap: "14px" } },
       h("div.reason-box", { style: { borderLeftColor: "var(--brand)" } }, h("div.pre", preview), h("div.small.muted", "Sent " + fmtDateTime(m.created_at))),
       h("div", h("div.section-title", `Seen by (${r.seen.length})`),
@@ -219,10 +356,13 @@ export function chatPanel(convId, opts = {}) {
   }
 
   async function editMessage(m) {
-    const t = h("textarea.textarea", { value: m.body });
-    await modal("Edit message", t, [
+    const t = h("textarea.textarea", { rows: 4 });
+    const wrap = h("div", t);
+    const mt = attachMentions(t, mentionPool);
+    mt.setText(m.body);
+    await modal("Edit message", wrap, [
       { label: "Cancel" },
-      { label: "Save", primary: true, onClick: async () => { await patch(`/messages/${m.id}`, { body: t.value }); } },
+      { label: "Save", primary: true, onClick: async () => { await patch(`/messages/${m.id}`, { body: mt.encode() }); } },
     ]);
   }
   async function deleteMessage(m) {
@@ -235,10 +375,16 @@ export function chatPanel(convId, opts = {}) {
   function renderHead() {
     if (opts.header === false || !detail) return;
     const s = detail.summary;
-    const sub = s.kind === "direct" ? "Direct chat" : s.kind === "main" ? `Everyone · ${s.member_count} members`
-      : s.kind === "task" ? "Task chat" : `${s.member_count} members`;
+    // online status: the other person (direct chats) or how many members are online
+    const other = s.kind === "direct" && s.other_user ? state.usersById.get(s.other_user.id) : null;
+    const onlineCount = (detail.members || []).filter((m) => !isMe(m.user.id) && state.usersById.get(m.user.id)?.online).length;
+    const base = s.kind === "main" ? `Everyone · ${s.member_count} members` : s.kind === "task" ? "Task chat" : `${s.member_count} members`;
+    const sub = s.kind === "direct"
+      ? (other?.online ? h("span.presence.on", "Active now")
+        : other?.last_seen_at ? h("span.presence", "Last seen " + fmtLastSeen(other.last_seen_at)) : "Direct chat")
+      : h("span", base, onlineCount ? h("span.presence.on", ` · ${onlineCount} online`) : null);
     clear(headEl,
-      s.kind === "direct" ? avatar(s.other_user, "lg") : h("span.avatar.lg", { style: { background: "var(--brand)" } }, s.kind === "main" ? "P" : s.kind === "task" ? "T" : "#"),
+      s.kind === "direct" ? h("span.av-wrap", avatar(s.other_user, "lg"), other?.online ? h("span.online-dot", { title: "Active now" }) : null) : h("span.avatar.lg", { style: { background: "var(--brand)" } }, s.kind === "main" ? "P" : s.kind === "task" ? "T" : "#"),
       h("div.grow", h("h2.ellipsis", s.name), h("div.small.muted", sub)),
       s.kind === "task" && s.task_id ? h("a.btn.sm", { href: "#/tasks/" + s.task_id }, "Open task") : null,
       s.is_member ? h("button.btn.ghost.icon", { title: s.muted ? "Unmute notifications" : "Mute notifications", onclick: toggleMute }, icon(s.muted ? "bellOff" : "bell")) : null,
@@ -323,6 +469,8 @@ export function chatPanel(convId, opts = {}) {
     typingEl.textContent = "";
     markRead();
   });
+  listen("presence", () => renderHead());
+  const headTimer = setInterval(() => !destroyed && renderHead(), 60_000); // keep "last seen 5 min ago" fresh
   listen("live:message_updated", ({ message }) => {
     const i = messages.findIndex((x) => x.id === message.id);
     if (i >= 0) { messages[i] = message; renderAll(true); }
@@ -347,6 +495,7 @@ export function chatPanel(convId, opts = {}) {
     el,
     destroy() {
       destroyed = true;
+      clearInterval(headTimer);
       listeners.forEach(([t, f]) => bus.removeEventListener(t, f));
       window.removeEventListener("focus", onFocus);
       if (state.openConversation === convId) state.openConversation = null;

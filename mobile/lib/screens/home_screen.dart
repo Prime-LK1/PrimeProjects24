@@ -4,6 +4,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../widgets/link_text.dart';
 import '../app_state.dart';
 import 'chat_view.dart';
 import 'chats_screen.dart';
@@ -44,6 +45,9 @@ class _HomeScreenState extends State<HomeScreen> {
       nav.push(MaterialPageRoute(builder: (_) => ChatScreen(conversationId: data['conversation_id'])));
     } else if (data['kind'] == 'user_signup' && context.read<AppState>().canManageUsers) {
       nav.push(MaterialPageRoute(builder: (_) => const UsersScreen(standalone: true)));
+    } else if (data.containsKey('update')) {
+      final u = context.read<AppState>().update;
+      if (u != null) openDownloadPage('${u['download_url']}');
     }
   }
 
@@ -84,10 +88,50 @@ class _HomeScreenState extends State<HomeScreen> {
     final i = tab.clamp(0, pages.length - 1);
     return Scaffold(
       body: IndexedStack(index: i, children: [for (final p in pages) p.$1]),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: i,
-        onDestinationSelected: (v) => setState(() => tab = v),
-        destinations: [for (final p in pages) p.$2],
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (s.update != null && !s.updateDismissed) _UpdateBanner(s),
+          NavigationBar(
+            selectedIndex: i,
+            onDestinationSelected: (v) => setState(() => tab = v),
+            destinations: [for (final p in pages) p.$2],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Opens the download page (README → Downloads) in the phone's browser.
+Future<void> openDownloadPage(String url) => openLink(url);
+
+class _UpdateBanner extends StatelessWidget {
+  const _UpdateBanner(this.s);
+  final AppState s;
+
+  @override
+  Widget build(BuildContext context) {
+    final u = s.update!;
+    final cs = Theme.of(context).colorScheme;
+    return Material(
+      color: cs.primaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 8, 6, 8),
+        child: Row(
+          children: [
+            Icon(Icons.system_update, color: cs.onPrimaryContainer),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Version ${u['version']} is available',
+                style: TextStyle(color: cs.onPrimaryContainer, fontWeight: FontWeight.w600),
+              ),
+            ),
+            TextButton(onPressed: s.dismissUpdate, child: const Text('Later')),
+            FilledButton(onPressed: () => openDownloadPage('${u['download_url']}'), child: const Text('Download')),
+          ],
+        ),
       ),
     );
   }

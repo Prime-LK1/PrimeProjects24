@@ -35,7 +35,10 @@ async fn upgrade(
 }
 
 async fn handle(st: AppState, user_id: String, full_name: String, mobile: bool, socket: WebSocket) {
-    let (conn_id, mut rx) = st.hub.register(&user_id, mobile);
+    let (conn_id, mut rx, first) = st.hub.register(&user_id, mobile);
+    if first {
+        presence(&st, &user_id, true).await;
+    }
     let (mut sink, mut stream) = socket.split();
     tracing::debug!("ws connected: {user_id} (#{conn_id})");
 
@@ -95,6 +98,23 @@ async fn handle(st: AppState, user_id: String, full_name: String, mobile: bool, 
         }
     }
     writer.abort();
-    st.hub.unregister(&user_id, conn_id);
+    if st.hub.unregister(&user_id, conn_id) {
+        presence(&st, &user_id, false).await;
+    }
     tracing::debug!("ws disconnected: {user_id} (#{conn_id})");
+}
+
+/// Saves "last seen" and tells everyone this user came online / went offline.
+async fn presence(st: &AppState, user_id: &str, online: bool) {
+    let now = crate::db::now_ms();
+    let _ = sqlx::query("UPDATE users SET last_seen_at = ? WHERE id = ?")
+        .bind(now)
+        .bind(user_id)
+        .execute(&st.db)
+        .await;
+    st.hub.send_to_all(&ServerEvent::Presence {
+        user_id: user_id.to_string(),
+        online,
+        last_seen_at: Some(now),
+    });
 }

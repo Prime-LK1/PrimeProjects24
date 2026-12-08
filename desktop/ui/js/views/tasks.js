@@ -1,9 +1,10 @@
 // Tasks page: filtered list + task detail (info, people, files, history, task chat).
 
+import { attachMentions } from "./mentions.js";
 import { get, post, patch, put, del, upload, bus } from "../api.js";
 import {
   h, clear, icon, avatar, person, fmtDateTime, fmtRelative, fmtSize, toLocalInput, statusBadge, prioTag,
-  STATUS_LABEL, PRIORITY_LABEL, modal, confirmBox, popupMenu, toast, toastError, debounce,
+  STATUS_LABEL, PRIORITY_LABEL, modal, confirmBox, popupMenu, toast, toastError, debounce, richText,
 } from "../ui.js";
 import { state, can, go, isMe, activeUsers } from "../app.js";
 import { chatPanel } from "./chatpanel.js";
@@ -102,7 +103,7 @@ async function renderDetail() {
     clear(detailEl, h("div.empty", e.message));
     return;
   }
-  panel = chatPanel(detail.conversation_id, { header: false });
+  panel = chatPanel(detail.conversation_id, { header: false, mentionPool: () => [...detail.assignees, ...detail.watchers] });
   const chat = h("div.task-chat", h("div.chat-head", icon("chat"), h("h3.grow", "Task chat"), h("span.small.muted", "Assignees and viewers can chat here")), panel.el);
   const info = h("div.task-info.scroll");
   const head = h("div.task-head");
@@ -154,7 +155,7 @@ function fillDetail(head, info) {
       h("span.k", "Created"), h("span.small", fmtDateTime(t.created_at)),
       t.completed_by ? [h("span.k", "Completed by"), h("span", person(t.completed_by), h("span.small.muted", "  " + fmtDateTime(t.completed_at)))] : null),
     t.overdue_reason ? h("div.reason-box", h("div.section-title", { style: { margin: 0 } }, "Reason for overdue completion"), h("div.pre", t.overdue_reason)) : null,
-    t.description ? h("div", h("div.section-title", "Description"), h("div.pre", t.description)) : null,
+    t.description ? h("div", h("div.section-title", "Description"), h("div.pre", richText(t.description))) : null,
     h("div", h("div.row", h("div.section-title.grow", "Assignees"), t.can_edit ? h("button.link.small", { onclick: () => editPeople(true) }, "Change") : null),
       h("div.people", t.assignees.map(person))),
     h("div", h("div.row", h("div.section-title.grow", "Viewers"), t.can_edit ? h("button.link.small", { onclick: () => editPeople(false) }, "Change") : null),
@@ -242,20 +243,24 @@ async function complete() {
   ]);
 }
 
-function taskForm(t) {
+function taskForm(t, pool) {
   const title = h("input.input", { value: t?.title || "", maxLength: 200 });
-  const desc = h("textarea.textarea", { value: t?.description || "", rows: 4 });
+  const desc = h("textarea.textarea", { rows: 4, placeholder: "Type @ to mention an assignee or viewer" });
+  const descWrap = h("div", desc);
+  const mentions = attachMentions(desc, () => (pool ? pool() : []).filter((u) => !isMe(u.id)));
+  mentions.setText(t?.description || "");
   const prio = h("select.select", Object.entries(PRIORITY_LABEL).map(([k, v]) => h("option", { value: k, selected: (t?.priority || "normal") === k }, v)));
   const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); tomorrow.setHours(17, 0, 0, 0);
   const deadline = h("input.input", { type: "datetime-local", value: toLocalInput(t?.deadline || tomorrow.getTime()) });
-  return { title, desc, prio, deadline, value: () => ({ title: title.value, description: desc.value, priority: prio.value, deadline: new Date(deadline.value).getTime() }) };
+  return { title, desc: descWrap, prio, deadline, value: () => ({ title: title.value, description: mentions.encode(), priority: prio.value, deadline: new Date(deadline.value).getTime() }) };
 }
 
 async function newTask() {
-  const f = taskForm();
   const users = activeUsers();
   const assignees = userPicker(users, []);
   const watchers = userPicker(users, [], { placeholder: "Optional — people who can follow the task" });
+  // mentions in the description: only the people chosen as assignees / viewers
+  const f = taskForm(null, () => [...assignees.value(), ...watchers.value()].map((id) => state.usersById.get(id)).filter(Boolean));
   const body = h("div.col", { style: { gap: "14px" } },
     h("label.field", "Title", f.title),
     h("label.field", "Description", f.desc),
@@ -276,7 +281,7 @@ async function newTask() {
 }
 
 async function editTask() {
-  const f = taskForm(detail);
+  const f = taskForm(detail, () => [...detail.assignees, ...detail.watchers].map((u) => state.usersById.get(u.id) || u));
   await modal("Edit task", h("div.col", { style: { gap: "14px" } },
     h("label.field", "Title", f.title), h("label.field", "Description", f.desc),
     h("div.row", { style: { gap: "12px" } }, h("label.field.grow", "Deadline", f.deadline), h("label.field", { style: { width: "160px" } }, "Priority", f.prio))), [

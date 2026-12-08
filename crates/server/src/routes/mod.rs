@@ -1,4 +1,6 @@
+pub mod app_version;
 pub mod auth;
+pub mod avatars;
 pub mod chat;
 pub mod files;
 pub mod notifications;
@@ -27,6 +29,8 @@ pub fn router(state: AppState) -> Router {
         .merge(files::routes())
         .merge(ws::routes())
         .merge(reports::routes())
+        .merge(app_version::routes())
+        .merge(avatars::routes())
         .with_state(state)
 }
 

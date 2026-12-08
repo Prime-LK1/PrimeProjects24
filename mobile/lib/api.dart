@@ -185,6 +185,44 @@ class Api {
 
   String fileUrl(String id) => '$server/api/files/$id';
 
+  // ---------- profile pictures ----------
+  final _avatars = <String, Future<Uint8List?>>{};
+
+  /// A user's picture (cached per version for this session); null if none or unreachable.
+  Future<Uint8List?> avatarBytes(String userId, int version) {
+    final key = '$userId:$version';
+    return _avatars.putIfAbsent(key, () async {
+      try {
+        await freshToken();
+        final r = await _dio.get<List<int>>(
+          '$server/api/users/$userId/avatar?v=$version',
+          options: Options(headers: authHeader, responseType: ResponseType.bytes),
+        );
+        if (r.statusCode == 200 && r.data != null) return Uint8List.fromList(r.data!);
+      } catch (_) {}
+      _avatars.remove(key); // try again next time
+      return null;
+    });
+  }
+
+  /// Sets my profile picture (any image; the server crops the centre square). Returns my profile.
+  Future<Map<String, dynamic>> setAvatar(String name, List<int> bytes) async {
+    if (bytes.length > 15 * 1024 * 1024) throw ApiException(413, 'Pictures must be smaller than 15 MB');
+    await freshToken();
+    Response r;
+    try {
+      r = await _dio.put(
+        '$server/api/me/avatar',
+        data: FormData.fromMap({'file': MultipartFile.fromBytes(bytes, filename: name)}),
+        options: Options(headers: authHeader),
+      );
+    } on DioException {
+      throw ApiException(0, 'Cannot reach the server');
+    }
+    if (r.statusCode != 200) throw ApiException(r.statusCode ?? 0, r.data is Map ? r.data['message'] ?? 'Upload failed' : 'Upload failed');
+    return Map<String, dynamic>.from(r.data);
+  }
+
   /// Downloads a file into the app's Downloads folder; returns the saved path.
   Future<String> download(Attachment a, {void Function(double)? onProgress}) async {
     if (a.expired) throw ApiException(410, '"${a.fileName}" has expired and was deleted from the server');

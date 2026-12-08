@@ -44,6 +44,7 @@ pub fn routes() -> Router<AppState> {
             patch(edit_message).delete(delete_message),
         )
         .route("/api/messages/{id}/receipts", get(message_receipts))
+        .route("/api/messages/{id}/reaction", axum::routing::put(react).delete(unreact))
 }
 
 const MAX_MESSAGE_CHARS: usize = 10_000;
@@ -125,20 +126,61 @@ struct MessageRow {
     created_at: i64,
     edited_at: Option<i64>,
     deleted_at: Option<i64>,
+    reply_to_id: Option<String>,
 }
 
 const MSG_SELECT: &str =
     "SELECT m.id, m.conversation_id, m.sender_id, u.full_name AS sender_name, m.kind, m.body,
-       m.created_at, m.edited_at, m.deleted_at
+       m.created_at, m.edited_at, m.deleted_at, m.reply_to_id
   FROM messages m LEFT JOIN users u ON u.id = m.sender_id";
+
+/// Short previews of the messages being replied to.
+async fn reply_previews(db: &SqlitePool, ids: &[String]) -> AppResult<HashMap<String, ReplyPreview>> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<(String, Option<String>, Option<String>, String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT m.id, m.sender_id, u.full_name, m.body, m.deleted_at,
+                (SELECT a.original_name FROM attachments a WHERE a.message_id = m.id ORDER BY a.created_at LIMIT 1)
+           FROM messages m LEFT JOIN users u ON u.id = m.sender_id
+          WHERE m.id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(serde_json::to_string(ids).map_err(anyhow::Error::from)?)
+    .fetch_all(db)
+    .await?;
+    for (id, sender_id, sender_name, body, deleted_at, file) in rows {
+        let deleted = deleted_at.is_some();
+        let mut short: String = body.chars().take(160).collect();
+        if body.chars().count() > 160 {
+            // never cut a mention in half
+            if let Some(cut) = short.rfind("@[").filter(|&p| !short[p..].contains(')')) {
+                short.truncate(cut);
+            }
+            short.push('…');
+        }
+        out.insert(id.clone(), ReplyPreview {
+            id,
+            sender: sender_id.map(|id| UserRef { id, full_name: sender_name.unwrap_or_default() }),
+            body: if deleted { String::new() } else { short },
+            attachment: if deleted { None } else { file },
+            deleted,
+        });
+    }
+    Ok(out)
+}
 
 async fn to_dtos(db: &SqlitePool, rows: Vec<MessageRow>) -> AppResult<Vec<MessageDto>> {
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let mut atts = files::for_messages(db, &ids).await?;
+    let mut reacts = reactions_for(db, &ids).await?;
+    let reply_ids: Vec<String> = rows.iter().filter_map(|r| r.reply_to_id.clone()).collect();
+    let replies = reply_previews(db, &reply_ids).await?;
     Ok(rows
         .into_iter()
         .map(|r| {
             let deleted = r.deleted_at.is_some();
+            let reactions = if deleted { vec![] } else { reacts.remove(&r.id).unwrap_or_default() };
             MessageDto {
                 attachments: if deleted {
                     vec![]
@@ -159,10 +201,30 @@ async fn to_dtos(db: &SqlitePool, rows: Vec<MessageRow>) -> AppResult<Vec<Messag
                 conversation_id: r.conversation_id,
                 created_at: r.created_at,
                 edited_at: r.edited_at,
+                reactions,
+                reply_to: r.reply_to_id.as_ref().and_then(|id| replies.get(id).cloned()),
                 deleted,
             }
         })
         .collect())
+}
+
+async fn reactions_for(db: &SqlitePool, message_ids: &[String]) -> AppResult<HashMap<String, Vec<ReactionDto>>> {
+    let mut out: HashMap<String, Vec<ReactionDto>> = HashMap::new();
+    if message_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT r.message_id, r.emoji, u.id, u.full_name FROM message_reactions r JOIN users u ON u.id = r.user_id
+          WHERE r.message_id IN (SELECT value FROM json_each(?)) ORDER BY r.created_at, r.rowid",
+    )
+    .bind(serde_json::to_string(message_ids).map_err(anyhow::Error::from)?)
+    .fetch_all(db)
+    .await?;
+    for (mid, emoji, id, full_name) in rows {
+        out.entry(mid).or_default().push(ReactionDto { emoji, user: UserRef { id, full_name } });
+    }
+    Ok(out)
 }
 
 pub async fn message_by_id(db: &SqlitePool, id: &str) -> AppResult<MessageDto> {
@@ -227,7 +289,7 @@ pub async fn broadcast_new(st: &AppState, message_ids: &[String]) -> AppResult<(
                         .join(", ")
                 )
             } else {
-                message.body.chars().take(240).collect()
+                plain_text(&message.body).chars().take(240).collect()
             };
             let data = std::collections::BTreeMap::from([
                 ("kind".to_string(), "message".to_string()),
@@ -284,14 +346,26 @@ async fn insert_message(
     kind: &str,
     body: &str,
 ) -> AppResult<String> {
+    insert_message_reply(conn, conv_id, sender, kind, body, None).await
+}
+
+async fn insert_message_reply(
+    conn: &mut SqliteConnection,
+    conv_id: &str,
+    sender: Option<&str>,
+    kind: &str,
+    body: &str,
+    reply_to: Option<&str>,
+) -> AppResult<String> {
     let id = db::new_id();
-    sqlx::query("INSERT INTO messages (id, conversation_id, sender_id, kind, body, created_at) VALUES (?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO messages (id, conversation_id, sender_id, kind, body, created_at, reply_to_id) VALUES (?,?,?,?,?,?,?)")
         .bind(&id)
         .bind(conv_id)
         .bind(sender)
         .bind(kind)
         .bind(body)
         .bind(db::now_ms())
+        .bind(reply_to)
         .execute(conn)
         .await?;
     Ok(id)
@@ -305,8 +379,19 @@ pub async fn create_user_message(
     body: &str,
     attachment_ids: &[String],
     task_id: Option<&str>,
+    reply_to: Option<&str>,
 ) -> AppResult<MessageDto> {
     let body = body.trim();
+    if let Some(r) = reply_to {
+        let ok: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM messages WHERE id = ? AND conversation_id = ? AND kind != 'system'")
+            .bind(r)
+            .bind(conv_id)
+            .fetch_optional(&st.db)
+            .await?;
+        if ok.is_none() {
+            return Err(AppError::bad("The message you're replying to isn't in this chat"));
+        }
+    }
     if body.chars().count() > MAX_MESSAGE_CHARS {
         return Err(AppError::bad("Message is too long (max 10,000 characters)"));
     }
@@ -315,13 +400,55 @@ pub async fn create_user_message(
     }
     let kind = if body.is_empty() { "file" } else { "text" };
     let mut tx = st.db.begin().await?;
-    let id = insert_message(&mut tx, conv_id, Some(&me.id), kind, body).await?;
+    let id = insert_message_reply(&mut tx, conv_id, Some(&me.id), kind, body, reply_to).await?;
     files::claim(&mut tx, me, attachment_ids, &id, task_id).await?;
     // Your own message marks the conversation as read for you.
     record_read(&mut tx, conv_id, &me.id, db::now_ms()).await?;
     tx.commit().await?;
     broadcast_new(st, std::slice::from_ref(&id)).await?;
+    notify_mentions(st, me, conv_id, body, &[]).await?;
     message_by_id(&st.db, &id).await
+}
+
+/// "X mentioned you": for people newly mentioned in `body` who are in the chat (not the sender).
+async fn notify_mentions(st: &AppState, me: &AuthUser, conv_id: &str, body: &str, already: &[String]) -> AppResult<()> {
+    let ids: Vec<String> = mention_ids(body).into_iter().filter(|id| !already.contains(id) && id != &me.id).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let members = member_ids(&st.db, conv_id).await?;
+    let targets: Vec<String> = ids.into_iter().filter(|id| members.contains(id)).collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let (kind, name, task_id): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT c.kind, c.name, (SELECT t.id FROM tasks t WHERE t.conversation_id = c.id) FROM conversations c WHERE c.id = ?",
+    )
+    .bind(conv_id)
+    .fetch_one(&st.db)
+    .await?;
+    let place = match (kind.as_str(), name) {
+        ("direct", _) | (_, None) => "a chat".to_string(),
+        ("task", Some(n)) => format!("the task \"{n}\""),
+        (_, Some(n)) => n,
+    };
+    let mut data = std::collections::BTreeMap::from([("conversation_id".to_string(), conv_id.to_string())]);
+    if let Some(t) = task_id {
+        data.insert("task_id".into(), t);
+    }
+    crate::notify::notify_users(
+        st,
+        targets,
+        Some(&me.id),
+        &crate::notify::Notification {
+            kind: "mention",
+            title: format!("{} mentioned you in {place}", me.full_name),
+            body: plain_text(body).chars().take(200).collect(),
+            data,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- conversations: list & detail
@@ -805,7 +932,7 @@ async fn send_message(
 ) -> AppResult<Json<MessageDto>> {
     conversation_access(&st, &me, &id).await?;
     Ok(Json(
-        create_user_message(&st, &me, &id, &req.body, &req.attachment_ids, None).await?,
+        create_user_message(&st, &me, &id, &req.body, &req.attachment_ids, None, req.reply_to_id.as_deref()).await?,
     ))
 }
 
@@ -840,6 +967,8 @@ async fn edit_message(
         .execute(&st.db)
         .await?;
     broadcast_updated(&st, &id).await?;
+    // people added as mentions by the edit are told too
+    notify_mentions(&st, &me, &m.conversation_id, body, &mention_ids(&m.body)).await?;
     Ok(Json(message_by_id(&st.db, &id).await?))
 }
 
@@ -904,6 +1033,51 @@ async fn record_read(
 }
 
 /// Who has seen a message (and when), and who hasn't yet. For the sender and administrators.
+/// Sets (or replaces) my reaction on a message.
+async fn react(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<ReactRequest>,
+) -> AppResult<Json<MessageDto>> {
+    let m = own_message(&st, &me, &id).await?;
+    if m.kind == MessageKind::System || m.deleted {
+        return Err(AppError::bad("You can't react to this message"));
+    }
+    let emoji = req.emoji.trim();
+    if !REACTION_EMOJIS.contains(&emoji) {
+        return Err(AppError::bad("Unknown reaction"));
+    }
+    sqlx::query(
+        "INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?,?,?,?)
+         ON CONFLICT(message_id, user_id) DO UPDATE SET emoji = excluded.emoji, created_at = excluded.created_at",
+    )
+    .bind(&id)
+    .bind(&me.id)
+    .bind(emoji)
+    .bind(db::now_ms())
+    .execute(&st.db)
+    .await?;
+    broadcast_updated(&st, &id).await?;
+    Ok(Json(message_by_id(&st.db, &id).await?))
+}
+
+/// Removes my reaction (only mine).
+async fn unreact(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<MessageDto>> {
+    own_message(&st, &me, &id).await?;
+    sqlx::query("DELETE FROM message_reactions WHERE message_id = ? AND user_id = ?")
+        .bind(&id)
+        .bind(&me.id)
+        .execute(&st.db)
+        .await?;
+    broadcast_updated(&st, &id).await?;
+    Ok(Json(message_by_id(&st.db, &id).await?))
+}
+
 async fn message_receipts(
     State(st): State<AppState>,
     CurrentUser(me): CurrentUser,

@@ -30,7 +30,7 @@ def main(server_bin, shots):
     port = ui_smoke.PORT
     env = dict(os.environ, DATA_DIR=data_dir, BIND_ADDR=f"127.0.0.1:{port}", JWT_SECRET="ui-test-secret-ui-test-secret-1234567",
                SUPER_ADMIN_EMAIL="boss@prime.lk", SUPER_ADMIN_NAME="Prime Boss", SCHEDULER_INTERVAL_SECS="1", RUST_LOG="warn",
-               SIGNUP_MODE="approval", ALLOWED_EMAIL_DOMAINS="prime.lk")
+               SIGNUP_MODE="approval", ALLOWED_EMAIL_DOMAINS="prime.lk", APP_RELEASE_TOKEN="mobile-release-token")
     env.pop("SMTP_HOST", None)
     server = subprocess.Popen([server_bin], env=env)
     try:
@@ -48,7 +48,7 @@ def main(server_bin, shots):
 
         shutil.rmtree(os.path.expanduser("~/.local/share/lk.pela.prime_mobile"), ignore_errors=True)  # fresh app data
         defines = [f"--dart-define=SERVER=http://127.0.0.1:{port}", f"--dart-define=SERVER_URL=http://127.0.0.1:{port}", f"--dart-define=SHOTS={os.path.abspath(shots)}",
-                   f"--dart-define=KAS_TOKEN={seed['kas_token']}", f"--dart-define=DM_ID={seed['kasun_dm']}"]
+                   f"--dart-define=KAS_TOKEN={seed['kas_token']}", f"--dart-define=DM_ID={seed['kasun_dm']}", "--dart-define=APP_BUILD=5", "--dart-define=APP_VERSION=1.0.5"]
         cmd = ["flutter", "test", "integration_test/app_test.dart", "-d", "linux", *defines]
         if not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
             cmd = ["xvfb-run", "-a", "-s", "-screen 0 1280x1024x24", *cmd]

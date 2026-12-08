@@ -108,6 +108,51 @@ completed_late, completion_rate, on_time_rate, avg_completion_hours}, people[{us
 late, overdue_open, open}], tasks[{id, title, priority, status, created_by, assignees, created_at, deadline, completed_at,
 completed_by, on_time, days_late, overdue_reason}]}`.
 
+## Mentions
+Message bodies and task descriptions store mentions as `@[Full Name](user-id)`; apps show them as
+clickable names (profile card) and plain `@Full Name` in previews. People newly mentioned get a
+`mention` notification (`data`: `conversation_id`, `task_id` for task chats/descriptions) — in chats only
+members, in task descriptions only assignees and viewers. Apps offer: group/direct → members,
+main chat → everyone, task chat/description → assignees + viewers.
+
+## Replies
+`POST /conversations/{id}/messages` accepts `reply_to_id` (a message of the same chat). Messages carry
+`reply_to: {id, sender, body (≤160 chars), attachment, deleted}` or null.
+
+## Online status
+Users carry `online` (an app is connected now) and `last_seen_at`. Everyone gets
+`presence {user_id, online, last_seen_at}` when someone's first app connects or last app disconnects.
+
+## Reactions
+Messages carry `reactions: [{emoji, user:{id, full_name}}]` (oldest first, one per person).
+Allowed emojis: 👍 😂 🤔 🤦‍♂️.
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| PUT | `/messages/{id}/reaction` | `{emoji}` | sets or replaces my reaction → the message |
+| DELETE | `/messages/{id}/reaction` | – | removes my reaction (only mine) → the message |
+
+Everyone in the chat gets `message_updated`.
+
+## Profile pictures
+Users carry `avatar_version` (null = no picture).
+
+| Method | Path | Body | Notes |
+|---|---|---|---|
+| PUT | `/me/avatar` | multipart `file` (JPG/PNG/WebP/GIF/BMP, ≤ 15 MB) | turned upright (camera EXIF), centre square, 256×256 JPEG → my profile |
+| DELETE | `/me/avatar` | – | → my profile |
+| GET | `/users/{id}/avatar?v={avatar_version}` | – | JPEG, cached for a year (new picture = new version). Header or `?token=` |
+
+Changes send `users_changed` to everyone.
+
+## App updates
+`GET /app-version` (no sign-in) → `{build, version, download_url, released_at}`; `build` 0 = none published.
+Apps compare `build` with their own build number (GitHub run number) and offer the download.
+
+`POST /app-version` `{build, version, download_url}` with header `Authorization: Bearer <APP_RELEASE_TOKEN>`
+(called by the "Build apps" workflow). 401 wrong token · 403 when `APP_RELEASE_TOKEN` isn't set ·
+an older `build` never replaces a newer one. Connected apps get an `app_update` event.
+
 ## Devices (mobile push)
 | Method | Path | Body |
 |---|---|---|
@@ -166,6 +211,9 @@ Server → app (JSON, field `type`):
 | `notification_new` | `notification` | show a desktop notification; bump the badge |
 | `account_updated` | – | your role/permissions changed: reload `/me` |
 | `qr_login_used` | – | your sign-in QR code was just used on a phone |
+| `users_changed` | – | someone joined / was approved, removed or changed: reload `GET /users` |
+| `app_update` | `build`, `version`, `download_url` | a newer app build was published |
+| `presence` | `user_id`, `online`, `last_seen_at` | someone came online / went offline |
 | `pong` | – | reply to `ping` |
 
 Phones connect with `?client=mobile`; while connected they get no push.

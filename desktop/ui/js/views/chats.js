@@ -1,5 +1,6 @@
 // Chats page: conversation list (main, groups, direct, tasks) + open conversation.
 
+import { plainMentions } from "./mentions.js";
 import { on, post, bus } from "../api.js";
 import { h, clear, icon, avatar, fmtShort, modal, popupMenu, toastError } from "../ui.js";
 import { state, isMe, go, loadConvs, activeUsers } from "../app.js";
@@ -61,7 +62,7 @@ function preview(c) {
   const m = c.last_message;
   if (!m) return "No messages yet";
   if (m.deleted) return "Message deleted";
-  const text = m.body || "📎 " + m.attachments.map((a) => a.file_name).join(", ");
+  const text = plainMentions(m.body) || "📎 " + m.attachments.map((a) => a.file_name).join(", ");
   if (m.kind === "system") return text;
   const who = isMe(m.sender?.id) ? "You" : c.kind === "direct" ? "" : m.sender?.full_name.split(" ")[0];
   return (who ? who + ": " : "") + text;

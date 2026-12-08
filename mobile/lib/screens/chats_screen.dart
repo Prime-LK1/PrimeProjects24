@@ -2,6 +2,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../widgets/mentions.dart';
 import '../api.dart';
 import '../app_state.dart';
 import '../models.dart';
@@ -22,7 +23,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
     final m = c.lastMessage;
     if (m == null) return 'No messages yet';
     if (m.deleted) return 'Message deleted';
-    final text = m.body.isNotEmpty ? m.body : '📎 ${m.attachments.map((a) => a.fileName).join(', ')}';
+    final text = m.body.isNotEmpty ? plainMentions(m.body) : '📎 ${m.attachments.map((a) => a.fileName).join(', ')}';
     if (m.isSystem) return text;
     final who = s.isMe(m.sender?.id)
         ? 'You'

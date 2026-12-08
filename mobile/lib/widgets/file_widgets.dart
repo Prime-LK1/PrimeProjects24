@@ -196,29 +196,60 @@ class UploadChip extends StatelessWidget {
   final VoidCallback onRemove;
   const UploadChip(this.u, {super.key, required this.onRemove});
   @override
-  Widget build(BuildContext context) => Container(
-    width: 170,
-    padding: const EdgeInsets.all(8),
-    decoration: BoxDecoration(
-      border: Border.all(color: u.failed ? Brand.overdue : Theme.of(context).dividerColor),
-      borderRadius: BorderRadius.circular(8),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(u.file.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
-            ),
-            InkWell(onTap: onRemove, child: const Icon(Icons.close, size: 16)),
-          ],
+  Widget build(BuildContext context) {
+    final ok = u.done != null;
+    final (status, color) = u.failed
+        ? ('Failed', Brand.overdue)
+        : ok
+        ? ('✓ Uploaded', Brand.completed)
+        : u.progress >= 1
+        ? ('Finishing…', muted(context))
+        : ('Uploading ${(u.progress * 100).round()}%', muted(context));
+    return Container(
+      width: 170,
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        border: Border.all(
+          color: u.failed
+              ? Brand.overdue
+              : ok
+              ? Brand.completed
+              : Theme.of(context).dividerColor,
         ),
-        Text(fmtSize(u.file.length), style: TextStyle(fontSize: 11, color: muted(context))),
-        const SizedBox(height: 4),
-        LinearProgressIndicator(value: u.failed ? 0 : u.progress, minHeight: 3),
-      ],
-    ),
-  );
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(u.file.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 12)),
+              ),
+              InkWell(onTap: onRemove, child: const Icon(Icons.close, size: 16)),
+            ],
+          ),
+          Text.rich(
+            TextSpan(
+              children: [
+                TextSpan(
+                  text: '${fmtSize(u.file.length)} · ',
+                  style: TextStyle(color: muted(context)),
+                ),
+                TextSpan(
+                  text: status,
+                  style: TextStyle(color: color, fontWeight: ok || u.failed ? FontWeight.w600 : null),
+                ),
+              ],
+            ),
+            style: const TextStyle(fontSize: 11),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          if (!ok && !u.failed) ...[const SizedBox(height: 4), LinearProgressIndicator(value: u.progress, minHeight: 3)],
+        ],
+      ),
+    );
+  }
 }

@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../widgets/link_text.dart';
 import '../api.dart';
 import '../app_state.dart';
 import '../live.dart';
@@ -225,7 +226,7 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> with SingleTickerPr
               controller: tabs,
               children: [
                 RefreshIndicator(onRefresh: _load, child: _details(task)),
-                ChatView(conversationId: task.conversationId),
+                ChatView(conversationId: task.conversationId, mentionPool: () => [...task.assignees, ...task.watchers]),
               ],
             ),
     );
@@ -300,7 +301,11 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> with SingleTickerPr
             ),
           ),
         ],
-        if (t.description.isNotEmpty) ...[const SizedBox(height: 16), const SectionTitle('Description'), SelectableText(t.description)],
+        if (t.description.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          const SectionTitle('Description'),
+          LinkText(t.description, selectable: true, linkColor: Theme.of(context).colorScheme.primary),
+        ],
         const SizedBox(height: 16),
         SectionTitle('Assignees', trailing: t.canEdit ? _linkButton('Change', () => _people(true)) : null),
         Wrap(spacing: 6, runSpacing: 6, children: [for (final u in t.assignees) PersonChip(u)]),

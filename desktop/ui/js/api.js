@@ -124,6 +124,19 @@ export async function loadMe() {
 // ---------- files ----------
 export const MAX_FILE = 100 * 1024 * 1024;
 
+/** Sets (file) or removes (null) my profile picture; returns my updated profile. */
+export async function setAvatar(file) {
+  if (!file) return api("DELETE", "/me/avatar");
+  if (file.size > 15 * 1024 * 1024) throw new ApiError(413, "too_large", "Pictures must be smaller than 15 MB");
+  const fd = new FormData();
+  fd.append("file", file, file.name);
+  const r = await fetch(session.server + "/api/me/avatar", { method: "PUT", body: fd, headers: { Authorization: "Bearer " + await freshToken() } })
+    .catch(() => { throw new ApiError(0, "offline", "Cannot reach the server"); });
+  const data = await r.json().catch(() => null);
+  if (!r.ok) throw new ApiError(r.status, data?.error, data?.message || "Upload failed");
+  return data;
+}
+
 /** Uploads one file; onProgress(0..1). Resolves to the attachment. */
 export async function upload(file, onProgress) {
   if (file.size > MAX_FILE) throw new ApiError(413, "too_large", `"${file.name}" is larger than 100 MB`);

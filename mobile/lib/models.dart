@@ -17,6 +17,9 @@ class User {
   final bool isActive, mustChangePassword, pendingApproval, canCreateTasks, canDeleteTasks;
   final int createdAt;
   final int? lastLoginAt;
+  final int? avatarVersion;
+  bool online; // has an app open (live: presence events)
+  int? lastSeenAt;
   User.fromJson(Json j)
     : id = j['id'],
       email = j['email'],
@@ -29,7 +32,10 @@ class User {
       canCreateTasks = j['can_create_tasks'] ?? false,
       canDeleteTasks = j['can_delete_tasks'] ?? false,
       createdAt = _i(j['created_at']),
-      lastLoginAt = _io(j['last_login_at']);
+      lastLoginAt = _io(j['last_login_at']),
+      avatarVersion = _io(j['avatar_version']),
+      online = j['online'] ?? false,
+      lastSeenAt = _io(j['last_seen_at']);
   UserRef get ref => UserRef(id, fullName);
   int get rank => const {'super_admin': 4, 'admin': 3, 'manager': 2, 'member': 1}[role] ?? 1;
 }
@@ -116,6 +122,8 @@ class Message {
   final int createdAt;
   final int? editedAt;
   final bool deleted;
+  final List<Reaction> reactions;
+  final ReplyPreview? replyTo;
   Message.fromJson(Json j)
     : id = j['id'],
       conversationId = j['conversation_id'],
@@ -125,8 +133,33 @@ class Message {
       attachments = (j['attachments'] as List? ?? []).map((e) => Attachment.fromJson(e)).toList(),
       createdAt = _i(j['created_at']),
       editedAt = _io(j['edited_at']),
-      deleted = j['deleted'] ?? false;
+      deleted = j['deleted'] ?? false,
+      reactions = (j['reactions'] as List? ?? []).map((e) => Reaction.fromJson(e)).toList(),
+      replyTo = j['reply_to'] == null ? null : ReplyPreview.fromJson(j['reply_to']);
   bool get isSystem => kind == 'system';
+}
+
+/// The four reactions: like, haha, question, oh no.
+const reactionEmojis = [('👍', 'Like'), ('😂', 'Haha'), ('🤔', 'Question'), ('🤦\u200d♂\ufe0f', 'Oh no')];
+
+/// Short preview of the message being replied to.
+class ReplyPreview {
+  final String id, body;
+  final UserRef? sender;
+  final String? attachment;
+  final bool deleted;
+  ReplyPreview.fromJson(Json j)
+    : id = j['id'],
+      body = j['body'] ?? '',
+      sender = j['sender'] == null ? null : UserRef.fromJson(j['sender']),
+      attachment = j['attachment'],
+      deleted = j['deleted'] ?? false;
+}
+
+class Reaction {
+  final String emoji;
+  final UserRef user;
+  Reaction.fromJson(Json j) : emoji = j['emoji'], user = UserRef.fromJson(j['user']);
 }
 
 class Conversation {

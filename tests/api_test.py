@@ -81,6 +81,7 @@ def main(server_bin):
                SIGNUP_MODE="approval",
                FILE_JOB_EVERY_TICKS="1",
                ALLOWED_EMAIL_DOMAINS="prime.lk",
+               APP_RELEASE_TOKEN="release-token-123",
                RUST_LOG="warn")
     env.pop("SMTP_HOST", None)
     fcm = start_fake_fcm(data_dir)
@@ -227,6 +228,13 @@ def run(data_dir):
     unread = call("GET", "/notifications/unread-count", kas).json()["unread"]
     call("POST", "/notifications/read-all", kas)
     check(unread > 0 and call("GET", "/notifications/unread-count", kas).json()["unread"] == 0, "mark notifications read")
+    desc = f"Ask @[Sam Viewer]({sam_id}) to review; FYI @[Mala Manager]({mgr_id})"
+    check(call("PATCH", f"/tasks/{tid}", mgr, json={"description": desc}).json()["description"] == desc, "mentions saved in the description")
+    n = [x for x in call("GET", "/notifications", sam).json() if x["kind"] == "mention"]
+    check(len(n) == 1 and "mentioned you in the task" in n[0]["title"] and "@Sam Viewer" in n[0]["body"]
+          and n[0]["data"]["task_id"] == tid, "a viewer mentioned in the description is notified (plain @name)")
+    call("PATCH", f"/tasks/{tid}", mgr, json={"description": desc + " — updated"})
+    check(len([x for x in call("GET", "/notifications", sam).json() if x["kind"] == "mention"]) == 1, "editing doesn't notify the same person twice")
     check(call("DELETE", f"/tasks/{tid}", mgr).status_code == 200, "creator deletes task")
     check(call("GET", f"/tasks/{tid}", mgr).status_code == 404, "deleted task gone")
     return dict(admin=admin, mgr=mgr, kas=kas, nim=nim, sam=sam, mgr_id=mgr_id, kas_id=kas_id, nim_id=nim_id, sam_id=sam_id)
@@ -263,6 +271,16 @@ class Live:
         return None
 
 
+def make_png(w, h, rgb=(138, 42, 43)):
+    """A plain-colour PNG without any imaging library."""
+    import struct, zlib
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
 def upload(token, name, data):
     return requests.post(BASE + "/files", headers={"Authorization": f"Bearer {token}"},
                          files={"file": (name, data)}, timeout=120)
@@ -281,11 +299,24 @@ def run_chat(c):
     except websocket.WebSocketBadStatusException:
         check(True, "WebSocket rejects bad token")
 
+    print("Online status")
+    users = {u["id"]: u for u in call("GET", "/users", kas).json()}
+    check(users[sam_id]["online"] and not users[nim_id]["online"], "user list shows who is online")
+    live_nim = Live(nim)
+    check(live_kas.wait_for(lambda e: e["type"] == "presence" and e["user_id"] == nim_id and e["online"]) is not None,
+          "others are told live when someone comes online")
+    live_nim.ws.close()
+    e = live_kas.wait_for(lambda e: e["type"] == "presence" and e["user_id"] == nim_id and not e["online"])
+    check(e is not None and e["last_seen_at"] > 0, "…and when they go offline, with the last-seen time")
+    u = next(u for u in call("GET", "/users", kas).json() if u["id"] == nim_id)
+    check(not u["online"] and u["last_seen_at"] == e["last_seen_at"], "last seen is kept for later")
+
     print("Main chat")
     convs = call("GET", "/conversations", kas).json()
     main = next(x for x in convs if x["kind"] == "main")
     check(main["member_count"] == 7, "everyone is in the main chat")
     r = call("POST", f"/conversations/{main['id']}/messages", kas, json={"body": "Hello team"})
+    hello = r
     check(r.status_code == 200 and r.json()["sender"]["id"] == kas_id, "post in main chat")
     check(live_sam.wait_for(lambda e: e["type"] == "message_new" and e["message"]["body"] == "Hello team") is not None,
           "other users receive the message live")
@@ -295,6 +326,38 @@ def run_chat(c):
     nim_main = next(x for x in call("GET", "/conversations", nim).json() if x["kind"] == "main")
     check(nim_main["unread_count"] == 0, "mark conversation read")
     check(call("POST", f"/conversations/{main['id']}/messages", kas, json={"body": "   "}).status_code == 400, "empty message rejected")
+
+    print("Reactions")
+    hello_id = hello.json()["id"]
+    FACEPALM = "\U0001F926\u200d\u2642\ufe0f"
+    r = call("PUT", f"/messages/{hello_id}/reaction", sam, json={"emoji": "👍"})
+    check(r.status_code == 200 and [(x["emoji"], x["user"]["id"]) for x in r.json()["reactions"]] == [("👍", sam_id)], "react with 👍")
+    check(live_kas.wait_for(lambda e: e["type"] == "message_updated" and e["message"]["id"] == hello_id
+                            and len(e["message"]["reactions"]) == 1) is not None, "reaction appears live for others")
+    call("PUT", f"/messages/{hello_id}/reaction", nim, json={"emoji": FACEPALM})
+    r = call("PUT", f"/messages/{hello_id}/reaction", sam, json={"emoji": "😂"})
+    check(sorted((x["emoji"], x["user"]["full_name"]) for x in r.json()["reactions"]) == sorted([("😂", "Sam Viewer"), (FACEPALM, "Nimal Member")]),
+          "one reaction per person: a new emoji replaces mine; names show who reacted")
+    r = call("DELETE", f"/messages/{hello_id}/reaction", sam)
+    check([x["user"]["id"] for x in r.json()["reactions"]] == [nim_id], "removing takes away only my reaction")
+    check(call("PUT", f"/messages/{hello_id}/reaction", sam, json={"emoji": "❤️"}).status_code == 400, "only the four reactions are allowed")
+    check(any(len(m["reactions"]) == 1 for m in call("GET", f"/conversations/{main['id']}/messages", kas).json() if m["id"] == hello_id),
+          "reactions load with the messages")
+
+    print("Replies & mentions")
+    body = f"Agreed @[Nimal Member]({nim_id}), see above"
+    r = call("POST", f"/conversations/{main['id']}/messages", sam, json={"body": body, "reply_to_id": hello_id})
+    check(r.status_code == 200 and r.json()["reply_to"]["id"] == hello_id and r.json()["reply_to"]["body"] == "Hello team"
+          and r.json()["reply_to"]["sender"]["id"] == kas_id, "reply carries a preview of the quoted message")
+    check(live_kas.wait_for(lambda e: e["type"] == "message_new" and (e["message"].get("reply_to") or {}).get("id") == hello_id) is not None,
+          "replies arrive live with the quote")
+    n = [x for x in call("GET", "/notifications", nim).json() if x["kind"] == "mention"]
+    check(len(n) == 1 and "Sam Viewer mentioned you" in n[0]["title"] and "@Nimal Member" in n[0]["body"] and "](" not in n[0]["body"],
+          "the mentioned person is notified, text shown as plain @name")
+    check(not [x for x in call("GET", "/notifications", kas).json() if x["kind"] == "mention"], "people not mentioned aren't notified")
+    dm = call("POST", "/conversations/direct", mgr, json={"user_id": kas_id}).json()
+    r = call("POST", f"/conversations/{dm['id']}/messages", mgr, json={"body": "x", "reply_to_id": hello_id})
+    check(r.status_code == 400, "can't reply to a message from another chat")
 
     print("Direct chats")
     r = call("POST", "/conversations/direct", mgr, json={"user_id": kas_id})
@@ -436,8 +499,47 @@ def run_signup_permissions_receipts(c, data_dir):
     check(neela["pending_approval"] and neela["registered_via"] == "self", "admins see the pending sign-up")
     check(all(u["email"] != "neela@prime.lk" for u in call("GET", "/users", kas).json()), "members don't see pending sign-ups")
     check(call("POST", f"/users/{neela['id']}/approve", mgr).status_code == 403, "only administrators approve")
+    live_kas = Live(kas)
     r = call("POST", f"/users/{neela['id']}/approve", admin)
     check(r.status_code == 200 and not r.json()["pending_approval"] and r.json()["is_active"], "administrator approves")
+    check(live_kas.wait_for(lambda e: e["type"] == "users_changed") is not None,
+          "other users are told live to reload the user list")
+    check(any(u["email"] == "neela@prime.lk" for u in call("GET", "/users", kas).json()), "approved user appears for members")
+
+    print("Profile pictures")
+    r = requests.put(BASE + "/me/avatar", headers={"Authorization": f"Bearer {kas}"},
+                     files={"file": ("me.png", make_png(400, 300))}, timeout=20)
+    check(r.status_code == 200 and r.json()["avatar_version"], "upload my profile picture")
+    ver = r.json()["avatar_version"]
+    check(live_kas.wait_for(lambda e: e["type"] == "users_changed") is not None, "everyone is told to refresh pictures")
+    me_in_list = next(u for u in call("GET", "/users", nim).json() if u["id"] == kas_id)
+    check(me_in_list["avatar_version"] == ver, "the user list carries the picture version")
+    r = call("GET", f"/users/{kas_id}/avatar?v={ver}", nim)
+    check(r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.content[:2] == b"\xff\xd8"
+          and "immutable" in r.headers.get("cache-control", ""), "others get it as a cacheable JPEG")
+    import struct
+    sof = r.content.find(b"\xff\xc0")
+    check(struct.unpack(">HH", r.content[sof + 5:sof + 9]) == (256, 256), "cropped to a 256×256 square")
+    check(requests.get(BASE + f"/users/{kas_id}/avatar", timeout=10).status_code == 401, "pictures need a sign-in")
+    r = requests.put(BASE + "/me/avatar", headers={"Authorization": f"Bearer {kas}"}, files={"file": ("x.png", b"not an image")}, timeout=10)
+    check(r.status_code == 400, "non-pictures are rejected")
+    r = call("DELETE", "/me/avatar", kas)
+    check(r.status_code == 200 and r.json()["avatar_version"] is None
+          and call("GET", f"/users/{kas_id}/avatar", nim).status_code == 404, "remove my picture")
+    requests.put(BASE + "/me/avatar", headers={"Authorization": f"Bearer {kas}"}, files={"file": ("me.png", make_png(64, 64, (60, 110, 165)))}, timeout=20)
+
+    print("App updates")
+    check(call("GET", "/app-version").json()["build"] == 0, "no app version published yet (public endpoint)")
+    rel = {"build": 7, "version": "1.0.7", "download_url": "https://github.com/Prime-LK1/PrimeProjects24#downloads"}
+    check(call("POST", "/app-version", "wrong", json=rel).status_code == 401, "publishing needs the release token")
+    check(call("POST", "/app-version", kas, json=rel).status_code == 401, "a user's sign-in token can't publish")
+    r = call("POST", "/app-version", "release-token-123", json=rel)
+    check(r.status_code == 200 and r.json()["version"] == "1.0.7", "build workflow publishes a version")
+    check(live_kas.wait_for(lambda e: e["type"] == "app_update" and e["build"] == 7) is not None, "connected apps are told live")
+    r = call("POST", "/app-version", "release-token-123", json=dict(rel, build=6, version="1.0.6"))
+    check(r.json()["build"] == 7 and call("GET", "/app-version").json()["build"] == 7, "an older build never replaces a newer one")
+    check(call("POST", "/app-version", "release-token-123", json=dict(rel, download_url="javascript:alert(1)")).status_code == 400,
+          "download link must be http(s)")
     check("approved" in latest_mail(data_dir, "neela@prime.lk", r"Subject: (.+)"), "approval email sent")
     r = call("POST", "/auth/login", json={"email": "neela@prime.lk", "password": "NeelaPass2026"})
     check(r.status_code == 200 and not r.json()["user"]["must_change_password"], "approved user signs in with own password")

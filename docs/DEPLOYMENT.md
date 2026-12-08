@@ -119,6 +119,7 @@ SIGNUP_MODE=approval
 ALLOWED_EMAIL_DOMAINS=
 MEMBERS_CAN_CREATE_TASKS=false
 REPORT_MIN_ROLE=manager
+APP_RELEASE_TOKEN=<another long random text — same as the GitHub secret APP_RELEASE_TOKEN>
 ```
 
 Leave out `DATA_DIR`, `BIND_ADDR`, `DATABASE_URL`, `DEV_MAIL` and `FCM_SERVICE_ACCOUNT_FILE` — the stack sets those.
@@ -128,6 +129,7 @@ A random `JWT_SECRET`: `openssl rand -base64 48` (or any password generator, 64 
 
 | Secret | Required | Value |
 |---|---|---|
+| `APP_RELEASE_TOKEN` | recommended | Long random text, **the same value as `APP_RELEASE_TOKEN` in `SERVER_ENV`**. After each build the workflow reports the new version to the server, and installed apps show *"Update available"* with a link to the README Downloads. |
 | `APP_SERVER_URL` | ✅ | Server address built into every app: `https://pelaautomation.app/pp2` (same as `PUBLIC_URL`). Users never type it. Changing it needs a new app build. |
 | `ANDROID_KEYSTORE_BASE64` | ✅ * | Whole content of `secrets/prime-release.jks.base64.txt` |
 | `ANDROID_KEYSTORE_PASSWORD` | ✅ * | From `secrets/README-android-signing.txt` |

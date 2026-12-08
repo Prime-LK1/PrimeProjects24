@@ -2,6 +2,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../widgets/mentions.dart';
 import '../api.dart';
 import '../app_state.dart';
 import '../models.dart';
@@ -17,7 +18,8 @@ class TaskFormScreen extends StatefulWidget {
 
 class _TaskFormScreenState extends State<TaskFormScreen> {
   late final title = TextEditingController(text: widget.task?.title);
-  late final desc = TextEditingController(text: widget.task?.description);
+  final descMentions = MentionTracker();
+  late final desc = TextEditingController(text: descMentions.decode(widget.task?.description ?? ''));
   late String priority = widget.task?.priority ?? 'normal';
   late DateTime deadline;
   List<String> assignees = [], watchers = [];
@@ -58,7 +60,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
         return TaskDetail.fromJson(
           await api.post('/tasks', {
             'title': title.text.trim(),
-            'description': desc.text,
+            'description': descMentions.encode(desc.text),
             'priority': priority,
             'deadline': ms,
             'assignee_ids': assignees,
@@ -69,7 +71,7 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
       final t = widget.task!;
       final changes = <String, dynamic>{
         if (title.text.trim() != t.title) 'title': title.text.trim(),
-        if (desc.text != t.description) 'description': desc.text,
+        if (descMentions.encode(desc.text) != t.description) 'description': descMentions.encode(desc.text),
         if (priority != t.priority) 'priority': priority,
         if (ms != t.deadline) 'deadline': ms,
       };
@@ -99,7 +101,22 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
             controller: desc,
             minLines: 3,
             maxLines: 8,
-            decoration: const InputDecoration(labelText: 'Description'),
+            decoration: const InputDecoration(labelText: 'Description', hintText: 'Type @ to mention an assignee or viewer'),
+          ),
+          MentionSuggestions(
+            controller: desc,
+            tracker: descMentions,
+            // only the task's assignees and viewers can be mentioned
+            pool: () {
+              final t = widget.task;
+              final people = t != null
+                  ? [...t.assignees, ...t.watchers]
+                  : [
+                      ...assignees,
+                      ...watchers,
+                    ].map((id) => s.users.where((u) => u.id == id).firstOrNull?.ref).whereType<UserRef>().toList();
+              return people.where((u) => !s.isMe(u.id)).toList();
+            },
           ),
           const SizedBox(height: 12),
           Row(

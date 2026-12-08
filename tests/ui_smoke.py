@@ -49,6 +49,15 @@ def activate(data_dir, email, pw):
     return call("POST", "/auth/change-password", t["access_token"], json={"current_password": otp(data_dir, email), "new_password": pw})["access_token"]
 
 
+def make_png(w, h, rgb):
+    import struct, zlib
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
 def seed(data_dir):
     boss = activate(data_dir, "boss@prime.lk", "BossPass2026")
     ids = {}
@@ -60,6 +69,7 @@ def seed(data_dir):
     kas = activate(data_dir, "kasun@prime.lk", "KasPass2026")
     activate(data_dir, "nimal@prime.lk", "NimPass2026")
     sam = activate(data_dir, "sam@prime.lk", "SamPass2026")
+    requests.put(API + "/me/avatar", headers={"Authorization": f"Bearer {kas}"}, files={"file": ("kasun.png", make_png(120, 120, (58, 110, 165)))})
     now = int(time.time() * 1000)
     day = 86_400_000
     t1 = call("POST", "/tasks", mgr, json={"title": "Prepare Q1 site budget", "description": "Collect quotes from the three suppliers and draft the budget sheet.\nShare with finance by Friday.",
@@ -82,7 +92,7 @@ def seed(data_dir):
     call("POST", f"/conversations/{dm['id']}/messages", kas, json={"body": "Hi Mala, the budget draft is almost ready."})
     call("POST", "/conversations/group", sam, json={"name": "Site team", "member_ids": [ids["mala@prime.lk"], ids["kasun@prime.lk"]]})
     time.sleep(2.5)  # let the scheduler mark the inspection task overdue
-    return {"kasun_dm": dm["id"], "kas_token": kas, "main": main["id"], "data_dir": data_dir}
+    return {"kasun_dm": dm["id"], "kas_token": kas, "boss_token": boss, "main": main["id"], "data_dir": data_dir}
 
 
 def latest_code(data_dir, email):
@@ -102,7 +112,7 @@ def main(server_bin, shots):
     data_dir = tempfile.mkdtemp(prefix="prime-ui-")
     env = dict(os.environ, DATA_DIR=data_dir, BIND_ADDR=f"127.0.0.1:{PORT}", JWT_SECRET="ui-test-secret-ui-test-secret-1234567",
                SUPER_ADMIN_EMAIL="boss@prime.lk", SUPER_ADMIN_NAME="Prime Boss", SCHEDULER_INTERVAL_SECS="1", RUST_LOG="warn",
-               SIGNUP_MODE="approval", ALLOWED_EMAIL_DOMAINS="prime.lk")
+               SIGNUP_MODE="approval", ALLOWED_EMAIL_DOMAINS="prime.lk", APP_RELEASE_TOKEN="ui-release-token")
     env.pop("SMTP_HOST", None)
     server = subprocess.Popen([server_bin], env=env)
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=UI_DIR)
@@ -123,7 +133,7 @@ def main(server_bin, shots):
             page = browser.new_page(viewport={"width": 1366, "height": 820})
             page.on("console", lambda m: m.type == "error" and errors.append(m.text))
             page.on("pageerror", lambda e: errors.append(str(e)))
-            page.add_init_script(f"localStorage.setItem('pp24.devServer', 'http://127.0.0.1:{PORT}'); localStorage.setItem('pp24.notify', 'off');")
+            page.add_init_script(f"localStorage.setItem('pp24.devServer', 'http://127.0.0.1:{PORT}'); localStorage.setItem('pp24.notify', 'off'); localStorage.setItem('pp24.devBuild', '5');")
             page.goto(f"http://127.0.0.1:{UI_PORT}/index.html")
             try:
                 run_ui(page, shots, ctx_data)
@@ -208,24 +218,112 @@ def run_ui(page, shots, ctx_data):
             page.fill(".modal label:has-text('Title') input", "Prepare tender documents")
             page.fill(".modal label:has-text('Assign to') input", "Nimal")
             page.click(".picker .opt:has-text('Nimal Fernando')")
+            page.click(".modal label:has-text('Description') textarea")
+            page.keyboard.type("Ask @Sam")
+            page.wait_for_timeout(300)
+            assert page.locator(".mention-box .opt").count() == 0   # Samanthi isn't on this task
+            page.keyboard.press("Control+A")
+            page.keyboard.type("Coordinate with @Nim")
+            page.wait_for_selector(".mention-box .opt:has-text('Nimal Fernando')")
+            page.keyboard.press("Enter")
             page.screenshot(path=f"{shots}/03-new-task.png")
             page.click(".modal button:has-text('Create task')")
             page.wait_for_selector(".task-head h1:text-is('Prepare tender documents')")
+            page.wait_for_selector(".pre a.mention:text-is('@Nimal Fernando')")
             print("  ok  create task from the form")
+
+            # live: an admin adds a user while the manager is signed in → pickers know them without re-login
+            call("POST", "/users", ctx_data["boss_token"], json={"email": "dilan@prime.lk", "full_name": "Dilan Latecomer", "role": "member"})
+            time.sleep(1.0)
+            page.click("button:has-text('New task')")
+            page.fill(".modal label:has-text('Assign to') input", "Dilan")
+            page.wait_for_selector(".picker .opt:has-text('Dilan Latecomer')", timeout=5000)
+            page.keyboard.press("Escape")
+            page.wait_for_selector(".modal", state="detached")
+            print("  ok  a user added during the session appears in pickers without signing in again")
+
+            # live: the build workflow publishes a newer app build → "Update available" appears
+            assert page.locator(".update-box").count() == 0
+            r = requests.post(API + "/app-version", headers={"Authorization": "Bearer ui-release-token"}, timeout=10,
+                              json={"build": 6, "version": "1.0.6", "download_url": "https://github.com/Prime-LK1/PrimeProjects24#downloads"})
+            assert r.status_code == 200, r.text
+            page.wait_for_selector(".update-box:has-text('Version 1.0.6')", timeout=5000)
+            page.screenshot(path=f"{shots}/03b-update-available.png")
+            print("  ok  a new app build shows 'Update available' live")
 
             # live: Kasun posts in the DM → manager's chat list updates without reload
             page.click(".nav a[data-route=chats]")
             page.wait_for_selector(".list-item:has-text('Kasun Silva')")
+            # online status: Kasun has no app open → "Last seen …"; he connects → "Active now"
+            page.click(".list-item:has-text('Kasun Silva')")
+            page.wait_for_selector(".chat-head:has-text('Direct chat')")   # never had an app open yet
+            import websocket as _ws
+            kas_ws = _ws.create_connection(f"ws://127.0.0.1:{PORT}/api/ws?token={ctx_data['kas_token']}", timeout=10)
+            page.wait_for_selector(".chat-head .presence.on:has-text('Active now')")
+            page.wait_for_selector(".chat-head .online-dot")
+            page.locator(".chat-head").screenshot(path=f"{shots}/05f-online.png")
+            kas_ws.close()
+            page.wait_for_selector(".chat-head .presence:has-text('Last seen just now')")
+            print("  ok  chat header shows Active now / Last seen, live")
             call("POST", f"/conversations/{ctx_data['kasun_dm']}/messages", ctx_data["kas_token"], json={"body": "Sent you the draft just now."})
             page.wait_for_selector(".list-item:has-text('Sent you the draft just now.')")
             page.click(".list-item:has-text('Kasun Silva')")
             page.wait_for_selector(".bubble:has-text('Sent you the draft')")
+            call("POST", f"/conversations/{ctx_data['kasun_dm']}/messages", ctx_data["kas_token"],
+                 json={"body": "Budget sheet: https://example.com/q1-budget.xlsx."})
+            page.wait_for_selector(".bubble a.ext-link[href='https://example.com/q1-budget.xlsx']")
+            print("  ok  links in messages are clickable")
             page.fill(".composer textarea", "Thanks Kasun, reviewing now.")
             page.keyboard.press("Enter")
             page.wait_for_selector(".msg.mine .bubble:has-text('reviewing now')")
+
+            # reactions: click a message → emoji bar; react; click my chip again → removed
+            page.click(".bubble:has-text('Sent you the draft just now.') .body")
+            page.wait_for_selector(".react-bar")
+            page.click(".react-bar button:has-text('👍')")
+            page.wait_for_selector(".msg:has-text('Sent you the draft just now.') .react-chip.mine:has-text('👍')")
+            # someone else reacts to my message → appears live; their chip shows who reacted
+            mine_id = next(m["id"] for m in call("GET", f"/conversations/{ctx_data['kasun_dm']}/messages", ctx_data["kas_token"]) if "reviewing now" in m["body"])
+            call("PUT", f"/messages/{mine_id}/reaction", ctx_data["kas_token"], json={"emoji": "😂"})
+            page.wait_for_selector(".msg.mine:has-text('reviewing now') .react-chip:has-text('😂')")
+            page.screenshot(path=f"{shots}/05b-reactions.png")
+            page.click(".msg.mine:has-text('reviewing now') .react-chip:has-text('😂')")
+            page.wait_for_selector(".modal:has-text('Reactions'):has-text('Kasun Silva')")
+            page.keyboard.press("Escape")
+            page.click(".msg:has-text('Sent you the draft just now.') .react-chip.mine")
+            page.wait_for_selector(".msg:has-text('Sent you the draft just now.') .react-chip", state="detached")
+            print("  ok  emoji reactions: add, see who reacted, remove mine")
+
+            # reply + @mention: tap a message → Reply; type @Kas → pick; send → quote + clickable mention
+            page.click(".bubble:has-text('Sent you the draft just now.') .body")
+            page.click(".react-bar button.reply")
+            page.wait_for_selector(".reply-banner:has-text('Replying to Kasun Silva'):has-text('Sent you the draft')")
+            page.click(".composer textarea")
+            page.keyboard.type("Will check it, @Kas")
+            page.wait_for_selector(".mention-box .opt:has-text('Kasun Silva')")
+            page.keyboard.press("Enter")   # picks the suggestion (doesn't send)
+            assert page.input_value(".composer textarea") == "Will check it, @Kasun Silva "
+            page.keyboard.type("thanks")
+            page.keyboard.press("Enter")   # sends
+            page.wait_for_selector(".msg.mine:has-text('Will check it') .quote:has-text('Sent you the draft just now.')")
+            page.wait_for_selector(".msg.mine:has-text('Will check it') a.mention:text-is('@Kasun Silva')")
+            assert page.locator(".reply-banner.hidden").count() == 1
+            notes = call("GET", "/notifications", ctx_data["kas_token"])
+            assert any(n["kind"] == "mention" and "@Kasun Silva" in n["body"] for n in notes), notes
+            page.screenshot(path=f"{shots}/05d-reply-mention.png")
+            page.click(".msg.mine:has-text('Will check it') .quote")
+            page.wait_for_selector(".msg.flash:has-text('Sent you the draft just now.')")
+            page.click(".msg.mine:has-text('Will check it') a.mention")
+            page.wait_for_selector(".modal:has-text('Profile'):has-text('Kasun Silva'):has-text('kasun@prime.lk')")
+            page.wait_for_selector(".modal .profile-card .avatar.xxl.has-pic")
+            page.screenshot(path=f"{shots}/05e-profile-card.png")
+            page.click(".modal button:has-text('Message')")
+            page.wait_for_selector(".modal", state="detached")
+            print("  ok  reply with a quote; @mention picked from the list, notified, opens the profile card")
             page.set_input_files(".composer input[type=file]", files=[{"name": "site-photo.png", "mimeType": "image/png",
                                  "buffer": open(os.path.join(UI_DIR, "img", "icon.png"), "rb").read()}])
-            page.wait_for_function("document.querySelector('.pending-file .progress > div')?.style.width === '100%'")
+            page.wait_for_selector(".pending-file.done:has-text('✓ Uploaded')")
+            page.locator(".composer").screenshot(path=f"{shots}/05c-upload-done.png")
             page.click(".composer button[title=Send]")
             page.wait_for_selector(".msg.mine img.thumb")
             page.wait_for_function("[...document.querySelectorAll('img.thumb')].every(i => i.complete && i.naturalWidth > 0)")
@@ -265,10 +363,29 @@ def run_ui(page, shots, ctx_data):
             page.click(".chip:has-text('Light')")
             page.screenshot(path=f"{shots}/08-settings.png")
 
+            # profile picture: Kasun's (set earlier) shows in the chat list; I add mine in Settings
+            assert page.locator(".nav .me .avatar.has-pic").count() == 0
+            page.set_input_files("input[type=file][accept^='image/png']", files=[{"name": "me.png", "mimeType": "image/png", "buffer": make_png(300, 200, (138, 42, 43))}])
+            page.wait_for_selector(".toast:has-text('Profile photo updated')")
+            page.wait_for_selector(".nav .me .avatar.has-pic")
+            page.wait_for_selector(".settings .avatar.xl.has-pic")
+            page.click(".nav a[data-route=chats]")
+            page.wait_for_selector(".list-item:has-text('Kasun Silva') .avatar.has-pic")
+            page.click(".list-item:has-text('Kasun Silva')")
+            page.wait_for_selector(".msg:not(.mine) .avatar.has-pic")
+            page.screenshot(path=f"{shots}/08c-profile-pictures.png")
+            page.click(".nav a[data-route=settings]")
+            page.click("button:has-text('Remove photo')")
+            page.wait_for_selector(".toast:has-text('Profile photo removed')")
+            page.wait_for_selector(".nav .me .avatar:not(.has-pic)")
+            print("  ok  profile pictures: add / remove mine, others' shown in chats")
+
             # sign in on a phone: QR dialog, phone redeems it, desktop confirms
             page.click("button:has-text('Show QR code')")
             page.wait_for_selector(".modal:has-text('Sign in on your phone')")
             assert page.locator(".modal input").count() == 0   # no server address to type any more
+            page.wait_for_selector(".modal svg")   # the first code appears by itself; replace it with a fresh one
+            page.wait_for_timeout(300)
             with page.expect_response(lambda r: r.url.endswith("/api/auth/qr")) as resp:
                 page.click(".modal button:has-text('New code')")
             url = resp.value.json()["url"]

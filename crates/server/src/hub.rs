@@ -21,26 +21,33 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn register(&self, user_id: &str, mobile: bool) -> (u64, UnboundedReceiver<String>) {
+    /// Adds a connection; `first` is true when the user just came online.
+    pub fn register(&self, user_id: &str, mobile: bool) -> (u64, UnboundedReceiver<String>, bool) {
         let (tx, rx) = unbounded_channel();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.conns
-            .lock()
-            .unwrap()
-            .entry(user_id.to_string())
-            .or_default()
-            .push(Conn { id, tx, mobile });
-        (id, rx)
+        let mut map = self.conns.lock().unwrap();
+        let list = map.entry(user_id.to_string()).or_default();
+        let first = list.is_empty();
+        list.push(Conn { id, tx, mobile });
+        (id, rx, first)
     }
 
-    pub fn unregister(&self, user_id: &str, conn_id: u64) {
+    /// Removes a connection; returns true when it was the user's last one (now offline).
+    pub fn unregister(&self, user_id: &str, conn_id: u64) -> bool {
         let mut map = self.conns.lock().unwrap();
         if let Some(list) = map.get_mut(user_id) {
             list.retain(|c| c.id != conn_id);
             if list.is_empty() {
                 map.remove(user_id);
+                return true;
             }
         }
+        false
+    }
+
+    /// True while the user has the desktop or mobile app open and connected.
+    pub fn is_online(&self, user_id: &str) -> bool {
+        self.conns.lock().unwrap().get(user_id).is_some_and(|l| !l.is_empty())
     }
 
     /// Closes every connection of a user (e.g. after deactivation).
@@ -59,6 +66,17 @@ impl Hub {
 
     pub fn send_to_user(&self, user_id: &str, event: &ServerEvent) {
         self.send_raw(std::iter::once(user_id), &to_json(event));
+    }
+
+    /// Sends to every connected user (e.g. the user list changed).
+    pub fn send_to_all(&self, event: &ServerEvent) {
+        let json = to_json(event);
+        let map = self.conns.lock().unwrap();
+        for list in map.values() {
+            for c in list {
+                let _ = c.tx.send(json.clone());
+            }
+        }
     }
 
     pub fn send_to_users<'a>(

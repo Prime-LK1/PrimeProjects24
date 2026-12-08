@@ -42,6 +42,8 @@ pub struct UserRow {
     pub registered_via: String,
     pub can_create_tasks: bool,
     pub can_delete_tasks: bool,
+    pub avatar_version: Option<i64>,
+    pub last_seen_at: Option<i64>,
 }
 
 impl UserRow {
@@ -67,13 +69,16 @@ impl UserRow {
             created_at: self.created_at,
             last_login_at: self.last_login_at,
             registered_via: self.registered_via,
+            avatar_version: self.avatar_version,
+            online: false,
+            last_seen_at: self.last_seen_at,
         }
     }
 }
 
 const USER_COLS: &str =
     "id, email, full_name, role, is_active, must_change_password, created_at, last_login_at, \
-                         approval_status, registered_via, can_create_tasks, can_delete_tasks";
+                         approval_status, registered_via, can_create_tasks, can_delete_tasks, avatar_version, last_seen_at";
 
 pub async fn find_user(db: &sqlx::SqlitePool, id: &str) -> AppResult<UserRow> {
     sqlx::query_as::<_, UserRow>(&format!("SELECT {USER_COLS} FROM users WHERE id = ?"))
@@ -104,7 +109,15 @@ async fn list_users(
     .bind(me.role.can_manage_users())
     .fetch_all(&st.db)
     .await?;
-    Ok(Json(rows.into_iter().map(UserRow::into_dto).collect()))
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| {
+                let mut u = r.into_dto();
+                u.online = st.hub.is_online(&u.id);
+                u
+            })
+            .collect(),
+    ))
 }
 
 async fn get_user(
@@ -112,7 +125,9 @@ async fn get_user(
     CurrentUser(_me): CurrentUser,
     Path(id): Path<String>,
 ) -> AppResult<Json<UserDto>> {
-    Ok(Json(find_user(&st.db, &id).await?.into_dto()))
+    let mut u = find_user(&st.db, &id).await?.into_dto();
+    u.online = st.hub.is_online(&u.id);
+    Ok(Json(u))
 }
 
 pub fn normalize_email(e: &str) -> AppResult<String> {
@@ -198,6 +213,7 @@ pub async fn create_user_internal(
     }
     res?;
     add_to_main_chat(st, &id).await?;
+    st.hub.send_to_all(&prime_shared::ServerEvent::UsersChanged);
     db::audit(
         &st.db,
         actor_id,
@@ -358,6 +374,7 @@ async fn update_user(
     }
     st.hub
         .send_to_user(&id, &prime_shared::ServerEvent::AccountUpdated);
+    st.hub.send_to_all(&prime_shared::ServerEvent::UsersChanged);
     Ok(Json(find_user(&st.db, &id).await?.into_dto()))
 }
 
@@ -437,6 +454,7 @@ async fn approve_user(
     .execute(&st.db)
     .await?;
     add_to_main_chat(&st, &id).await?;
+    st.hub.send_to_all(&prime_shared::ServerEvent::UsersChanged);
     db::audit(
         &st.db,
         Some(&me.id),
@@ -469,6 +487,7 @@ async fn reject_user(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    st.hub.send_to_all(&prime_shared::ServerEvent::UsersChanged);
     db::audit(&st.db, Some(&me.id), "user.reject", None, Some(&u.email)).await?;
     if let Err(e) = st.mailer.send_signup_rejected(&u.email, &u.full_name).await {
         tracing::error!("rejection email failed: {e:#}");

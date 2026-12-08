@@ -102,6 +102,12 @@ export async function downloadUrl(path, fileName) {
   }
 }
 
+/** Opens a web page in the user's normal browser. */
+export function openLink(url) {
+  if (isDesktop && T.opener?.openUrl) T.opener.openUrl(url).catch(() => window.open(url, "_blank"));
+  else window.open(url, "_blank");
+}
+
 export function showWindow() {
   if (isDesktop) invoke("show_window").catch(() => {});
   else window.focus();

@@ -162,6 +162,15 @@ pub struct UserDto {
     pub can_create_tasks: bool,
     #[serde(default)]
     pub can_delete_tasks: bool,
+    /// Profile picture version (`GET /api/users/{id}/avatar?v=…`); None = no picture.
+    #[serde(default)]
+    pub avatar_version: Option<i64>,
+    /// Has an app open right now.
+    #[serde(default)]
+    pub online: bool,
+    /// When the user's apps were last connected.
+    #[serde(default)]
+    pub last_seen_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +443,37 @@ pub struct MessageDto {
     pub created_at: i64,
     pub edited_at: Option<i64>,
     pub deleted: bool,
+    /// Emoji reactions, oldest first (one per person).
+    #[serde(default)]
+    pub reactions: Vec<ReactionDto>,
+    /// The message this one replies to (a short preview).
+    #[serde(default)]
+    pub reply_to: Option<ReplyPreview>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplyPreview {
+    pub id: String,
+    pub sender: Option<UserRef>,
+    /// Up to 160 characters (mentions kept as `@[Name](id)`); empty for files or deleted messages.
+    pub body: String,
+    /// File name when the quoted message is a file.
+    pub attachment: Option<String>,
+    pub deleted: bool,
+}
+
+/// The reactions people can pick: like, haha, question, oh no.
+pub const REACTION_EMOJIS: [&str; 4] = ["👍", "😂", "🤔", "🤦\u{200d}♂\u{fe0f}"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReactionDto {
+    pub emoji: String,
+    pub user: UserRef,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReactRequest {
+    pub emoji: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +558,9 @@ pub struct SendMessageRequest {
     /// Ids returned by `POST /api/files`.
     #[serde(default)]
     pub attachment_ids: Vec<String>,
+    /// Reply to this message (same chat).
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -574,6 +617,21 @@ pub enum ServerEvent {
     AccountUpdated,
     /// The sign-in QR code you showed was just used to sign in on a phone.
     QrLoginUsed,
+    /// Someone joined, was approved/removed, or a name/role/active state changed —
+    /// reload the user list (`GET /api/users`).
+    UsersChanged,
+    /// Someone came online (opened an app) or went offline (`last_seen_at` = now).
+    Presence {
+        user_id: String,
+        online: bool,
+        last_seen_at: Option<i64>,
+    },
+    /// A newer app build was published — offer the download.
+    AppUpdate {
+        build: i64,
+        version: String,
+        download_url: String,
+    },
 }
 
 /// Events sent by apps over the WebSocket.
@@ -582,4 +640,73 @@ pub enum ServerEvent {
 pub enum ClientEvent {
     Ping,
     Typing { conversation_id: String },
+}
+
+// ---------------------------------------------------------------- mentions
+
+/// Mentions are stored in message and task text as `@[Full Name](user-id)`; apps show them as
+/// clickable names. Returns (start, end, name, user_id) for each well-formed mention.
+pub fn find_mentions(text: &str) -> Vec<(usize, usize, &str, &str)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(rel) = text[i..].find("@[") {
+        let start = i + rel;
+        let after = start + 2;
+        let found = text[after..].find("](").and_then(|close| {
+            let name = &text[after..after + close];
+            let id_start = after + close + 2;
+            let id_end = id_start + text[id_start..].find(')')?;
+            let id = &text[id_start..id_end];
+            let ok_name = !name.is_empty() && name.len() <= 120 && !name.contains(['[', ']', '\n']);
+            let ok_id = !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            (ok_name && ok_id).then_some((start, id_end + 1, name, id))
+        });
+        match found {
+            Some(m) => {
+                i = m.1;
+                out.push(m);
+            }
+            None => i = after,
+        }
+    }
+    out
+}
+
+/// User ids mentioned in `text` (each once, in order).
+pub fn mention_ids(text: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for (_, _, _, id) in find_mentions(text) {
+        if !ids.iter().any(|x| x == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// `text` with mentions written as plain `@Full Name` (for notifications and previews).
+pub fn plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (s, e, name, _) in find_mentions(text) {
+        out.push_str(&text[last..s]);
+        out.push('@');
+        out.push_str(name);
+        last = e;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mentions() {
+        let t = "Hi @[Kasun Silva](ab-12) and @[Nimal](cd34), not @[bad] or @[x](no spaces!) — @[Kasun Silva](ab-12)";
+        assert_eq!(mention_ids(t), vec!["ab-12", "cd34"]);
+        assert_eq!(plain_text(t), "Hi @Kasun Silva and @Nimal, not @[bad] or @[x](no spaces!) — @Kasun Silva");
+        assert_eq!(plain_text("no mentions"), "no mentions");
+        assert!(find_mentions("@[").is_empty() && find_mentions("@[a](").is_empty());
+    }
 }

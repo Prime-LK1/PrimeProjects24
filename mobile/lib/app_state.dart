@@ -9,6 +9,8 @@ import 'api.dart';
 import 'live.dart';
 import 'models.dart';
 import 'push.dart';
+import 'version.dart';
+import 'widgets/mentions.dart';
 
 class AppState extends ChangeNotifier with WidgetsBindingObserver {
   User? user;
@@ -19,6 +21,10 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   bool notificationsOn = true;
   bool booting = true;
   bool offline = false;
+
+  /// Newer app build offered by the server ({build, version, download_url}), or null.
+  Map<String, dynamic>? update;
+  bool updateDismissed = false; // "Later" — until the app is opened again
 
   /// Conversation currently on screen (no notification for it).
   String? openConversation;
@@ -104,6 +110,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       config = Map<String, dynamic>.from(await api.get('/config'));
     } catch (_) {}
     await Future.wait([loadUsers(), loadConvs(), loadNotifCount()].map((f) => f.catchError((_) {})));
+    checkUpdate();
     _liveSub ??= live.events.listen(_onEvent);
     _onlineSub ??= live.online.stream.listen((on) {
       offline = !on;
@@ -140,11 +147,42 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  // ---------- "a new version is available" ----------
+  void dismissUpdate() {
+    updateDismissed = true;
+    notifyListeners();
+  }
+
+  Future<void> checkUpdate() async {
+    if (appBuild == 0) return; // development build
+    try {
+      _offerUpdate(Map<String, dynamic>.from(await api.get('/app-version')));
+    } catch (_) {}
+  }
+
+  Future<void> _offerUpdate(Map<String, dynamic> r) async {
+    final build = (r['build'] as num?)?.toInt() ?? 0;
+    if (appBuild == 0 || build <= appBuild) return;
+    update = r;
+    notifyListeners();
+    final p = await SharedPreferences.getInstance();
+    if (p.getInt('pp24.updateNotified') != build) {
+      p.setInt('pp24.updateNotified', build);
+      Push.show('PrimeProjects24 ${r['version']} is available', 'Tap to download the new version.', payload: 'update|');
+    }
+  }
+
   // ---------- data ----------
   Future<void> loadUsers() async {
     users = (await api.get('/users') as List).map((e) => User.fromJson(e)).toList();
+    _avatarVersions = {for (final u in users) u.id: u.avatarVersion};
     notifyListeners();
   }
+
+  /// Profile picture versions by user id (from the user list; mine from my profile).
+  Map<String, int?> _avatarVersions = {};
+  User? userById(String id) => users.where((u) => u.id == id).firstOrNull;
+  int? avatarVersionOf(String id) => user?.id == id ? user?.avatarVersion : _avatarVersions[id];
 
   Future<void> loadConvs() async {
     convs = (await api.get('/conversations') as List).map((e) => Conversation.fromJson(e)).toList();
@@ -163,6 +201,8 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
 
   void refreshAll() {
     loadConvsSoon();
+    loadUsers().catchError((_) {});
+    checkUpdate();
     loadNotifCount().catchError((_) {});
   }
 
@@ -202,7 +242,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         if (isMe(m.sender?.id) || muted || m.isSystem || !notificationsOn) return;
         if (openConversation == m.conversationId && foreground) return;
         final where = c != null && c.kind != 'direct' ? ' · ${c.name}' : '';
-        final body = m.body.isNotEmpty ? m.body : '📎 ${m.attachments.map((a) => a.fileName).join(', ')}';
+        final body = m.body.isNotEmpty ? plainMentions(m.body) : '📎 ${m.attachments.map((a) => a.fileName).join(', ')}';
         Push.show('${m.sender?.fullName ?? 'New message'}$where', body, payload: 'conversation_id|${m.conversationId}');
       case 'notification_new':
         final n = AppNotification.fromJson(e['notification']);
@@ -220,6 +260,18 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
         loadConvsSoon();
       case 'account_updated':
         reloadMe().catchError((_) {});
+      case 'users_changed':
+        loadUsers().catchError((_) {});
+      case 'app_update':
+        _offerUpdate(e);
+      case 'presence':
+        for (final u in users) {
+          if (u.id == e['user_id']) {
+            u.online = e['online'] == true;
+            u.lastSeenAt = (e['last_seen_at'] as num?)?.toInt() ?? u.lastSeenAt;
+          }
+        }
+        notifyListeners();
     }
   }
 

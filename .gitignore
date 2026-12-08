@@ -16,3 +16,4 @@ mobile/ios/Runner/GoogleService-Info.plist
 *.db-shm
 *.db-wal
 __pycache__/
+desktop/src-tauri/version.json

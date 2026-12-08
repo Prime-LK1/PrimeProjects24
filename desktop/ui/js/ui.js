@@ -107,12 +107,53 @@ export function initials(name = "") {
   return ((p[0]?.[0] || "") + (p.length > 1 ? p[p.length - 1][0] : "")).toUpperCase() || "?";
 }
 const AVATAR_COLORS = ["#8a2a2b", "#6f3a3a", "#9a5544", "#7a4a5a", "#5d4a7a", "#3f6178", "#4a6e55", "#8a6a3a", "#6a5a52", "#5a5a5a"];
+// ---------- profile pictures ----------
+// app.js tells us how to look up a user's picture version and how to download it;
+// every picture is downloaded once per version and kept as a blob URL.
+let avatarVersionOf = () => null, avatarFetch = null;
+const avatarCache = new Map();
+export function configureAvatars(versionOf, fetchBlob) { avatarVersionOf = versionOf; avatarFetch = fetchBlob; }
+function avatarUrl(id, v) {
+  const key = `${id}:${v}`;
+  if (!avatarCache.has(key)) {
+    avatarCache.set(key, avatarFetch(id, v).then((b) => (b ? URL.createObjectURL(b) : null)).catch(() => null));
+  }
+  return avatarCache.get(key);
+}
+function paintAvatar(el, id) {
+  const v = id && avatarVersionOf(id);
+  if (!v || !avatarFetch) { el.style.backgroundImage = ""; el.classList.remove("has-pic"); return; }
+  avatarUrl(id, v).then((url) => {
+    if (!url || el.dataset.uid !== id || avatarVersionOf(id) !== v) return;
+    el.style.backgroundImage = `url("${url}")`;
+    el.classList.add("has-pic");
+  });
+}
+/** Re-checks every avatar on screen (after the user list or a picture changed). */
+export function refreshAvatars(root = document) {
+  root.querySelectorAll(".avatar[data-uid]").forEach((el) => paintAvatar(el, el.dataset.uid));
+}
+
 export function avatar(user, size = "") {
   let hash = 0;
   for (const c of user?.id || user?.full_name || "") hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
-  return h("span.avatar", { class: size, title: user?.full_name, style: { background: AVATAR_COLORS[hash % AVATAR_COLORS.length] } }, initials(user?.full_name));
+  const el = h("span.avatar", { class: size, title: user?.full_name, style: { backgroundColor: AVATAR_COLORS[hash % AVATAR_COLORS.length] } }, initials(user?.full_name));
+  if (user?.id) { el.dataset.uid = user.id; paintAvatar(el, user.id); }
+  return el;
 }
 export const person = (u) => h("span.person", avatar(u, "sm"), u.full_name);
+
+/** "just now", "5 min ago", "today at 10:30", "yesterday at 18:05", "3 Dec" (for last seen). */
+export function fmtLastSeen(ms) {
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return "just now";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} min ago`;
+  const d = new Date(ms), today = new Date(), yest = new Date(); yest.setDate(today.getDate() - 1);
+  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  if (d.toDateString() === today.toDateString()) return `today at ${time}`;
+  if (d.toDateString() === yest.toDateString()) return `yesterday at ${time}`;
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: d.getFullYear() === today.getFullYear() ? undefined : "numeric" });
+}
 
 export function fmtDateTime(ms) {
   return new Date(ms).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -175,6 +216,7 @@ const ICONS = {
   moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
   sun: '<circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/>',
   bellOff: '<path d="M13.7 21a2 2 0 0 1-3.4 0M18.6 13A17.9 17.9 0 0 1 18 8M6.3 6.3A5.9 5.9 0 0 0 6 8c0 7-3 9-3 9h14M18 8a6 6 0 0 0-9.3-5M1 1l22 22"/>',
+  reply: '<path d="M9 17l-5-5 5-5"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
   eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
@@ -185,4 +227,45 @@ export function icon(name, size = 18) {
   span.style.display = "inline-flex";
   span.innerHTML = `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ""}</svg>`;
   return span;
+}
+
+// Web addresses in text: http(s)://… or www.… (trailing punctuation is not part of the link).
+const URL_RE = /\b(?:https?:\/\/|www\.)[^\s<>"']+/gi;
+function trimUrl(u) {
+  let url = u.replace(/[.,;:!?]+$/, "");
+  // drop a closing bracket that isn't part of the address, e.g. "(see https://x.lk)"
+  while (/[)\]}]$/.test(url)) {
+    const open = { ")": "(", "]": "[", "}": "{" }[url.slice(-1)];
+    if (url.split(open).length >= url.split(url.slice(-1)).length) break;
+    url = url.slice(0, -1);
+  }
+  return url;
+}
+/** Message / description text: @mentions become clickable names, web addresses clickable links. */
+export function richText(text) {
+  const out = [];
+  const src = String(text ?? "");
+  const re = /@\[([^\][\n]{1,120})\]\(([A-Za-z0-9-]{1,64})\)/g;
+  let last = 0;
+  for (const m of src.matchAll(re)) {
+    if (m.index > last) out.push(...linkify(src.slice(last, m.index)));
+    out.push(h("a.mention", { href: "#", "data-uid": m[2], title: "View profile" }, "@" + m[1]));
+    last = m.index + m[0].length;
+  }
+  if (last < src.length) out.push(...linkify(src.slice(last)));
+  return out;
+}
+
+/** Text with clickable links (opened in the browser by the click handler in app.js). */
+export function linkify(text) {
+  const out = [];
+  let last = 0;
+  for (const m of String(text ?? "").matchAll(URL_RE)) {
+    const url = trimUrl(m[0]);
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(h("a.ext-link", { href: /^www\./i.test(url) ? "https://" + url : url, title: url }, url));
+    last = m.index + url.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
 }

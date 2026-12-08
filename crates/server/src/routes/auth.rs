@@ -230,6 +230,7 @@ async fn forgot_password(
         json!({ "ok": true, "message": "If that email belongs to an active account, a reset code has been sent." }),
     );
     let Some(user) = find_active_by_email(&st, &req.email).await? else {
+        tracing::info!("password reset requested for {:?}: no active account with that email", req.email.trim());
         return Ok(reply);
     };
 
@@ -243,6 +244,7 @@ async fn forgot_password(
     .fetch_one(&st.db)
     .await?;
     if recent > 0 {
+        tracing::info!("password reset for {}: a code was already sent less than a minute ago", user.email);
         return Ok(reply);
     }
     // Older unused codes stop working.
@@ -266,6 +268,8 @@ async fn forgot_password(
         .await
     {
         tracing::error!("reset code email failed: {e:#}");
+    } else {
+        tracing::info!("password reset code emailed to {}", user.email);
     }
     Ok(reply)
 }
@@ -472,6 +476,8 @@ async fn register_verify(
         .execute(&st.db)
         .await?;
     db::audit(&st.db, Some(&id), "user.signup", Some(&id), Some(&email)).await?;
+    // Open sign-up: everyone can pick the new user right away. Approval mode: admins see the request.
+    st.hub.send_to_all(&prime_shared::ServerEvent::UsersChanged);
 
     if open {
         users::add_to_main_chat(&st, &id).await?;

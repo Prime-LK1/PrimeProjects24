@@ -1,7 +1,12 @@
 // Shared helpers: formatting, avatars, badges, dialogs, snackbars.
+import 'dart:typed_data';
+
 import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:provider/provider.dart';
 
+import 'api.dart';
+import 'app_state.dart';
 import 'models.dart';
 import 'theme.dart';
 
@@ -71,6 +76,20 @@ const _avatarColors = [
   Color(0xFF5A5A5A),
 ];
 
+/// "just now", "5 min ago", "today at 10:30", "yesterday at 18:05", "3 Dec" (for last seen).
+String fmtLastSeen(int ms) {
+  final diff = DateTime.now().millisecondsSinceEpoch - ms;
+  if (diff < 60000) return 'just now';
+  if (diff < 3600000) return '${diff ~/ 60000} min ago';
+  final d = DateTime.fromMillisecondsSinceEpoch(ms), now = DateTime.now();
+  final today = DateTime(now.year, now.month, now.day);
+  final day = DateTime(d.year, d.month, d.day);
+  final time = DateFormat.jm().format(d);
+  if (day == today) return 'today at $time';
+  if (day == today.subtract(const Duration(days: 1))) return 'yesterday at $time';
+  return DateFormat(d.year == now.year ? 'd MMM' : 'd MMM y').format(d);
+}
+
 class Avatar extends StatelessWidget {
   final UserRef? user;
   final double size;
@@ -83,13 +102,31 @@ class Avatar extends StatelessWidget {
     for (final c in (user?.id ?? user?.fullName ?? '').codeUnits) {
       hash = (hash * 31 + c) & 0x7fffffff;
     }
-    return CircleAvatar(
+    final fallback = CircleAvatar(
       radius: size / 2,
       backgroundColor: color ?? _avatarColors[hash % _avatarColors.length],
       child: Text(
         text ?? initials(user?.fullName ?? ''),
         style: TextStyle(color: Colors.white, fontSize: size * 0.36, fontWeight: FontWeight.w700),
       ),
+    );
+    // Profile picture, if this person has one (version from the user list).
+    final id = user?.id;
+    if (id == null || text != null) return fallback;
+    int? version;
+    try {
+      version = context.select<AppState, int?>((s) => s.avatarVersionOf(id));
+    } on ProviderNotFoundException {
+      return fallback;
+    }
+    if (version == null) return fallback;
+    final v = version;
+    return FutureBuilder<Uint8List?>(
+      key: ValueKey('$id:$v'),
+      future: api.avatarBytes(id, v),
+      builder: (_, snap) => snap.data == null
+          ? fallback
+          : CircleAvatar(radius: size / 2, backgroundColor: Colors.transparent, backgroundImage: MemoryImage(snap.data!)),
     );
   }
 }

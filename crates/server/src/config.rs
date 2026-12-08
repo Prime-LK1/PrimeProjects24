@@ -27,6 +27,8 @@ pub struct Config {
     pub fcm_service_account_file: Option<String>,
     /// Lowest role that may run task reports (member / manager / admin / super_admin).
     pub report_min_role: String,
+    /// Lets the GitHub build announce new app versions (POST /api/app-version). Unset = off.
+    pub app_release_token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +119,7 @@ impl Config {
                 r @ ("member" | "manager" | "admin" | "super_admin") => r.to_string(),
                 other => bail!("REPORT_MIN_ROLE must be member, manager, admin or super_admin (got {other:?})"),
             },
+            app_release_token: var("APP_RELEASE_TOKEN"),
             utc_offset_minutes: parse_offset(&var_or("UTC_OFFSET", "+05:30"))
                 .context("UTC_OFFSET must look like +05:30")?,
         })
