@@ -225,6 +225,8 @@ def run_ui(page, shots, ctx_data):
             page.keyboard.press("Control+A")
             page.keyboard.type("Coordinate with @Nim")
             page.wait_for_selector(".mention-box .opt:has-text('Nimal Fernando')")
+            mb, dt = page.locator(".modal .mention-box:not(.hidden)").bounding_box(), page.locator(".modal label:has-text('Description') textarea").bounding_box()
+            assert mb["y"] >= 0 and abs(mb["y"] - (dt["y"] + dt["height"])) < 20, (mb, dt)   # just below the description box
             page.keyboard.press("Enter")
             page.screenshot(path=f"{shots}/03-new-task.png")
             page.click(".modal button:has-text('Create task')")
@@ -301,6 +303,10 @@ def run_ui(page, shots, ctx_data):
             page.click(".composer textarea")
             page.keyboard.type("Will check it, @Kas")
             page.wait_for_selector(".mention-box .opt:has-text('Kasun Silva')")
+            page.screenshot(path=f"{shots}/05c2-mention-box.png")
+            box, ta = page.locator(".mention-box:not(.hidden)").bounding_box(), page.locator(".composer textarea").bounding_box()
+            # the list must be on screen, just above the message box
+            assert box["y"] >= 0 and abs((box["y"] + box["height"]) - ta["y"]) < 20 and abs(box["x"] - ta["x"]) < 80, (box, ta)
             page.keyboard.press("Enter")   # picks the suggestion (doesn't send)
             assert page.input_value(".composer textarea") == "Will check it, @Kasun Silva "
             page.keyboard.type("thanks")

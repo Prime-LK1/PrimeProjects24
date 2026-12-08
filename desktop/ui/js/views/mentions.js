@@ -17,10 +17,13 @@ export function attachMentions(textarea, pool) {
   const box = h("div.mention-box.hidden");
   let items = [], sel = 0, start = -1;
 
-  // the list floats above the textarea, inside its parent
+  // the list floats just above the textarea, positioned inside its parent
+  // (set always: the parent may not be on screen yet, so its style can't be checked here)
   const host = textarea.parentNode;
-  if (host && getComputedStyle(host).position === "static") host.style.position = "relative";
-  host?.append(box);
+  if (host) {
+    if (!host.style.position) host.style.position = "relative";
+    host.append(box);
+  }
 
   function query() {
     const pos = textarea.selectionStart, before = textarea.value.slice(0, pos);
