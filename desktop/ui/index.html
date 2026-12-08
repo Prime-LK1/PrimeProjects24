@@ -18,6 +18,24 @@
 <body>
   <div id="app"></div>
   <div class="toasts" id="toasts"></div>
+  <script>
+    // Safety net: if the app can't start (e.g. a broken build), say so instead of showing an empty window.
+    (function () {
+      var lastError = "";
+      addEventListener("error", function (e) { lastError = (e.message || "") + (e.filename ? " (" + e.filename.split("/").pop() + ":" + e.lineno + ")" : ""); }, true);
+      addEventListener("unhandledrejection", function (e) { lastError = String(e.reason && e.reason.message || e.reason); });
+      setTimeout(function () {
+        var app = document.getElementById("app");
+        if (app && !app.children.length) {
+          app.innerHTML = '<div style="max-width:520px;margin:15vh auto;padding:24px;font:14px system-ui,sans-serif;background:#fff;color:#222;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.25)">' +
+            '<h2 style="margin:0 0 8px;color:#8a2a2b">PrimeProjects24 couldn\'t start</h2>' +
+            '<p>Please install the latest version from the download page. If this keeps happening, send this to your administrator:</p>' +
+            '<pre style="white-space:pre-wrap;background:#f4eeee;padding:10px;border-radius:6px"></pre></div>';
+          app.querySelector("pre").textContent = lastError || "The app's files did not load.";
+        }
+      }, 6000);
+    })();
+  </script>
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

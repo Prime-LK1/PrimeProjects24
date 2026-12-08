@@ -12,6 +12,8 @@ echo  Server address: %URL%
 set "CFG=%~dp0desktop\ui\js\config.js"
 copy /y "%CFG%" "%CFG%.bak" >nul
 > "%CFG%" echo export const SERVER_URL = "%URL%";
+>> "%CFG%" echo export const APP_VERSION = "local";
+>> "%CFG%" echo export const APP_BUILD = 0;
 echo.
 echo  Building the Windows installers - takes several minutes...
 echo.
