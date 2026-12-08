@@ -24,6 +24,9 @@ permissions:
 env:
   # Server address built into every app, e.g. https://pelaautomation.app/pp2 (repository secret).
   APP_SERVER_URL: ${{ secrets.APP_SERVER_URL }}
+  # Every build gets version 1.0.<run number>; the apps compare build numbers to offer updates.
+  APP_BUILD: ${{ github.run_number }}
+  APP_VERSION: 1.0.${{ github.run_number }}
 
 jobs:
   desktop:
@@ -60,7 +63,8 @@ jobs:
           if [[ ! "$url" =~ ^https?://[^[:space:]\"]+$ ]]; then
             echo "::error::Set the repository secret APP_SERVER_URL, e.g. https://pelaautomation.app/pp2"; exit 1
           fi
-          printf '// Written by the GitHub build from the APP_SERVER_URL secret.\nexport const SERVER_URL = "%s";\n' "$url" > desktop/ui/js/config.js
+          printf '// Written by the GitHub build.\nexport const SERVER_URL = "%s";\nexport const APP_VERSION = "%s";\nexport const APP_BUILD = %s;\n' \
+            "$url" "$APP_VERSION" "$APP_BUILD" > desktop/ui/js/config.js
           cat desktop/ui/js/config.js
 
       - uses: dtolnay/rust-toolchain@stable
@@ -75,7 +79,10 @@ jobs:
 
       - name: Build installers
         working-directory: desktop/src-tauri
-        run: npx -y @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }} ${{ matrix.args }}
+        shell: bash
+        run: |
+          printf '{"version":"%s"}' "$APP_VERSION" > version.json
+          npx -y @tauri-apps/cli@2 build --bundles ${{ matrix.bundles }} ${{ matrix.args }} --config version.json
 
       - name: Give the files fixed names
         shell: bash
@@ -158,9 +165,11 @@ jobs:
           fi
           echo "Server address: $url"
           mkdir -p ../out
-          flutter build apk --release --build-number ${{ github.run_number }} --dart-define=SERVER_URL="$url"
+          v=(--build-name "$APP_VERSION" --build-number "$APP_BUILD" --dart-define=SERVER_URL="$url"
+             --dart-define=APP_BUILD="$APP_BUILD" --dart-define=APP_VERSION="$APP_VERSION")
+          flutter build apk --release "${v[@]}"
           cp build/app/outputs/flutter-apk/app-release.apk ../out/PrimeProjects24-android.apk
-          flutter build apk --release --build-number ${{ github.run_number }} --dart-define=SERVER_URL="$url" --target-platform android-arm64
+          flutter build apk --release "${v[@]}" --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk ../out/PrimeProjects24-android-arm64.apk
           ls -la ../out
 
@@ -201,8 +210,23 @@ jobs:
         with:
           tag_name: apps-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
-          name: PrimeProjects24 apps — build ${{ github.run_number }}
+          name: PrimeProjects24 ${{ env.APP_VERSION }}
           body_path: notes.md
           make_latest: "true"
           files: out/*
           fail_on_unmatched_files: true
+
+      - name: Tell the server (apps show "Update available")
+        env:
+          APP_RELEASE_TOKEN: ${{ secrets.APP_RELEASE_TOKEN }}
+        run: |
+          if [ -z "$APP_RELEASE_TOKEN" ]; then
+            echo "::warning::APP_RELEASE_TOKEN secret not set: installed apps won't be told about this version."; exit 0
+          fi
+          url="${APP_SERVER_URL%/}"; url="${url%/api}"; url="${url%/}"
+          body=$(printf '{"build":%s,"version":"%s","download_url":"%s/%s#downloads"}' \
+            "$APP_BUILD" "$APP_VERSION" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY")
+          code=$(curl -sS -o resp.txt -w '%{http_code}' -X POST "$url/api/app-version" \
+            -H "Authorization: Bearer $APP_RELEASE_TOKEN" -H "Content-Type: application/json" -d "$body")
+          cat resp.txt; echo
+          [ "$code" = 200 ] || { echo "::error::Server answered $code (check APP_RELEASE_TOKEN in SERVER_ENV and in the repository secrets)"; exit 1; }
