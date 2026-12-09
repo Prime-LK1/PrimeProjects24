@@ -152,6 +152,41 @@ pub async fn claim(
     Ok(())
 }
 
+/// A copy of an attachment for `me` to send elsewhere (forwarding): a new, unclaimed attachment
+/// with its own expiry clock. The bytes are hard-linked when possible, otherwise copied, so the
+/// two never affect each other when one is deleted or expires.
+pub async fn duplicate(st: &AppState, me: &AuthUser, att_id: &str) -> AppResult<String> {
+    let a = find_attachment(&st.db, att_id).await?;
+    if a.deleted_at.is_some() {
+        return Err(AppError::Gone(format!("“{}” has expired and can't be forwarded", a.original_name)));
+    }
+    let id = db::new_id();
+    let now = db::now_ms();
+    let (year, month) = year_month(now);
+    let rel = format!("{year:04}/{month:02}/{id}");
+    let (from, to) = (files_root(st).join(&a.storage_path), files_root(st).join(&rel));
+    tokio::fs::create_dir_all(to.parent().expect("has parent")).await.map_err(anyhow::Error::from)?;
+    if tokio::fs::hard_link(&from, &to).await.is_err() {
+        tokio::fs::copy(&from, &to).await.map_err(|_| AppError::Gone(format!("“{}” is no longer available", a.original_name)))?;
+    }
+    let expires_at = (a.size_bytes > LARGE_FILE_BYTES as i64).then(|| now + LARGE_FILE_KEEP_DAYS * db::DAY_MS);
+    sqlx::query(
+        "INSERT INTO attachments (id, uploader_id, original_name, mime_type, size_bytes, storage_path, created_at, expires_at)
+         VALUES (?,?,?,?,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(&me.id)
+    .bind(&a.original_name)
+    .bind(&a.mime_type)
+    .bind(a.size_bytes)
+    .bind(&rel)
+    .bind(now)
+    .bind(expires_at)
+    .execute(&st.db)
+    .await?;
+    Ok(id)
+}
+
 fn files_root(st: &AppState) -> PathBuf {
     st.config.data_dir.join("files")
 }

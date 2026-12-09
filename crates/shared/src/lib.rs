@@ -449,6 +449,15 @@ pub struct MessageDto {
     /// The message this one replies to (a short preview).
     #[serde(default)]
     pub reply_to: Option<ReplyPreview>,
+    /// Forwarded from another chat (shown as "Forwarded").
+    #[serde(default)]
+    pub forwarded: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ForwardRequest {
+    /// Chats to forward to (at most 20).
+    pub conversation_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

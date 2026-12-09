@@ -257,9 +257,28 @@ void main() {
     expect(find.text('Message'), findsWidgets);
     await tester.tapAt(const Offset(200, 60));
     await settle(tester);
+
+    // forward: tap a message → Forward → pick the main chat → send (the original, not the quote of it)
+    await tester.tap(find.byWidgetPredicate((w) => w is Text && w.data == 'Sent you the draft just now.' && w.style?.fontSize == 15));
+    await settle(tester);
+    await tester.tap(find.byKey(const Key('forward-button')));
+    await waitFor(tester, find.text('Forward to…'));
+    await tester.tap(find.byKey(const Key('fwd-Prime — Main chat')));
+    await settle(tester);
+    expect(find.text('Forward to 1'), findsOneWidget);
+    await shot('m09e-forward');
+    await tester.tap(find.byType(FloatingActionButton).last);
+    await waitFor(tester, find.text('Forwarded to 1 chat'));
+    final mainMsgs = (await dio.get('/conversations', options: Options(headers: {'Authorization': 'Bearer $kasToken'}))).data as List;
+    final mainId = mainMsgs.firstWhere((c) => c['kind'] == 'main')['id'];
+    final last =
+        ((await dio.get('/conversations/$mainId/messages', options: Options(headers: {'Authorization': 'Bearer $kasToken'}))).data as List)
+            .last;
+    expect(last['forwarded'], isTrue);
+    expect(last['body'], 'Sent you the draft just now.');
     await back(tester);
     await settle(tester);
-    debugPrint('ok  live chat, seen ticks, message info, reactions, reply + mention, profile');
+    debugPrint('ok  live chat, seen ticks, message info, reactions, reply + mention, profile, forward');
 
     // ---------- users, alerts, dark theme ----------
     await tester.tap(find.text('Users'));

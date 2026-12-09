@@ -4,6 +4,7 @@
 import { session, get, post, patch, put, del, upload, fileUrl, bus } from "../api.js";
 import { h, clear, icon, avatar, fmtLastSeen, fmtTime, fmtDay, fmtSize, fmtRelative, fmtDateTime, toast, toastError, modal, confirmBox, debounce, richText } from "../ui.js";
 import { attachMentions, plainMentions } from "./mentions.js";
+import { forwardDialog } from "./forward.js";
 import { sendLive } from "../live.js";
 import { download, windowFocused } from "../desktop.js";
 import { state, isMe, can, loadConvs, activeUsers, updateBadges } from "../app.js";
@@ -197,7 +198,8 @@ export function chatPanel(convId, opts = {}) {
       h("button", { class: e === mine ? "on" : "", title: e === mine ? `${label} — click to remove` : label,
         onclick: (ev) => { ev.stopPropagation(); react(m, e); } }, e)),
       h("span.sep"),
-      h("button.reply", { title: "Reply", onclick: (ev) => { ev.stopPropagation(); closeReactBar(); startReply(m); } }, icon("reply", 18)));
+      h("button.reply", { title: "Reply", onclick: (ev) => { ev.stopPropagation(); closeReactBar(); startReply(m); } }, icon("reply", 18)),
+      h("button.reply.fwd", { title: "Forward", onclick: (ev) => { ev.stopPropagation(); closeReactBar(); forwardDialog(m); } }, icon("forward", 18)));
   }
   function toggleReactBar(m, wrap) {
     const wasOpen = barFor === m.id;
@@ -236,6 +238,7 @@ export function chatPanel(convId, opts = {}) {
       && fmtDay(prev.created_at) === fmtDay(m.created_at);
     const bubble = h("div.bubble", { class: m.deleted ? "deleted" : "" },
       !mine && !cont && detail?.summary?.kind !== "direct" ? h("div.who", m.sender?.full_name) : null,
+      m.forwarded && !m.deleted ? h("div.fwd-label", icon("forward", 12), "Forwarded") : null,
       m.reply_to && !m.deleted ? h("div.quote", { title: "Go to the original message", onclick: (ev) => { ev.stopPropagation(); jumpTo(m.reply_to.id); } },
         h("div.qwho", m.reply_to.sender ? (isMe(m.reply_to.sender.id) ? "You" : m.reply_to.sender.full_name) : ""),
         h("div.qtext", quoteText(m.reply_to))) : null,
@@ -246,6 +249,7 @@ export function chatPanel(convId, opts = {}) {
     const canDelete = !m.deleted && (mine || can.manageUsers());
     const actions = !m.deleted ? h("div.msg-actions",
       h("button.btn.ghost.sm.icon", { title: "Reply", onclick: () => startReply(m) }, icon("reply", 14)),
+      h("button.btn.ghost.sm.icon", { title: "Forward", onclick: () => forwardDialog(m) }, icon("forward", 14)),
       mine ? h("button.btn.ghost.sm.icon", { title: "Seen by…", onclick: () => messageInfo(m) }, icon("eye", 14)) : null,
       mine ? h("button.btn.ghost.sm.icon", { title: "Edit", onclick: () => editMessage(m) }, icon("edit", 14)) : null,
       canDelete ? h("button.btn.ghost.sm.icon", { title: "Delete", onclick: () => deleteMessage(m) }, icon("trash", 14)) : null) : null;

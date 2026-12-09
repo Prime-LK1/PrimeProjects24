@@ -45,6 +45,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/api/messages/{id}/receipts", get(message_receipts))
         .route("/api/messages/{id}/reaction", axum::routing::put(react).delete(unreact))
+        .route("/api/messages/{id}/forward", post(forward))
 }
 
 const MAX_MESSAGE_CHARS: usize = 10_000;
@@ -127,11 +128,12 @@ struct MessageRow {
     edited_at: Option<i64>,
     deleted_at: Option<i64>,
     reply_to_id: Option<String>,
+    forwarded: bool,
 }
 
 const MSG_SELECT: &str =
     "SELECT m.id, m.conversation_id, m.sender_id, u.full_name AS sender_name, m.kind, m.body,
-       m.created_at, m.edited_at, m.deleted_at, m.reply_to_id
+       m.created_at, m.edited_at, m.deleted_at, m.reply_to_id, m.forwarded
   FROM messages m LEFT JOIN users u ON u.id = m.sender_id";
 
 /// Short previews of the messages being replied to.
@@ -203,6 +205,7 @@ async fn to_dtos(db: &SqlitePool, rows: Vec<MessageRow>) -> AppResult<Vec<Messag
                 edited_at: r.edited_at,
                 reactions,
                 reply_to: r.reply_to_id.as_ref().and_then(|id| replies.get(id).cloned()),
+                forwarded: r.forwarded,
                 deleted,
             }
         })
@@ -346,7 +349,7 @@ async fn insert_message(
     kind: &str,
     body: &str,
 ) -> AppResult<String> {
-    insert_message_reply(conn, conv_id, sender, kind, body, None).await
+    insert_message_reply(conn, conv_id, sender, kind, body, None, false).await
 }
 
 async fn insert_message_reply(
@@ -356,9 +359,10 @@ async fn insert_message_reply(
     kind: &str,
     body: &str,
     reply_to: Option<&str>,
+    forwarded: bool,
 ) -> AppResult<String> {
     let id = db::new_id();
-    sqlx::query("INSERT INTO messages (id, conversation_id, sender_id, kind, body, created_at, reply_to_id) VALUES (?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO messages (id, conversation_id, sender_id, kind, body, created_at, reply_to_id, forwarded) VALUES (?,?,?,?,?,?,?,?)")
         .bind(&id)
         .bind(conv_id)
         .bind(sender)
@@ -366,6 +370,7 @@ async fn insert_message_reply(
         .bind(body)
         .bind(db::now_ms())
         .bind(reply_to)
+        .bind(forwarded)
         .execute(conn)
         .await?;
     Ok(id)
@@ -380,6 +385,20 @@ pub async fn create_user_message(
     attachment_ids: &[String],
     task_id: Option<&str>,
     reply_to: Option<&str>,
+) -> AppResult<MessageDto> {
+    create_message_full(st, me, conv_id, body, attachment_ids, task_id, reply_to, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_message_full(
+    st: &AppState,
+    me: &AuthUser,
+    conv_id: &str,
+    body: &str,
+    attachment_ids: &[String],
+    task_id: Option<&str>,
+    reply_to: Option<&str>,
+    forwarded: bool,
 ) -> AppResult<MessageDto> {
     let body = body.trim();
     if let Some(r) = reply_to {
@@ -400,7 +419,7 @@ pub async fn create_user_message(
     }
     let kind = if body.is_empty() { "file" } else { "text" };
     let mut tx = st.db.begin().await?;
-    let id = insert_message_reply(&mut tx, conv_id, Some(&me.id), kind, body, reply_to).await?;
+    let id = insert_message_reply(&mut tx, conv_id, Some(&me.id), kind, body, reply_to, forwarded).await?;
     files::claim(&mut tx, me, attachment_ids, &id, task_id).await?;
     // Your own message marks the conversation as read for you.
     record_read(&mut tx, conv_id, &me.id, db::now_ms()).await?;
@@ -1033,6 +1052,46 @@ async fn record_read(
 }
 
 /// Who has seen a message (and when), and who hasn't yet. For the sender and administrators.
+/// Forwards a message (text + copies of its files) to other chats I can write in. Mentions become
+/// plain "@Name" so nobody is notified again; the copies are labelled "Forwarded".
+async fn forward(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path(id): Path<String>,
+    Json(req): Json<ForwardRequest>,
+) -> AppResult<Json<serde_json::Value>> {
+    let m = own_message(&st, &me, &id).await?;
+    if m.kind == MessageKind::System || m.deleted {
+        return Err(AppError::bad("This message can't be forwarded"));
+    }
+    let mut targets: Vec<String> = Vec::new();
+    for c in req.conversation_ids {
+        if !targets.contains(&c) {
+            targets.push(c);
+        }
+    }
+    if targets.is_empty() || targets.len() > 20 {
+        return Err(AppError::bad("Choose 1–20 chats"));
+    }
+    // check every destination first, so nothing is sent if one is not allowed
+    for c in &targets {
+        conversation_access(&st, &me, c).await?;
+    }
+    let body = plain_text(&m.body);
+    let mut sent = Vec::new();
+    for c in &targets {
+        let mut files = Vec::new();
+        for a in m.attachments.iter().filter(|a| !a.expired) {
+            files.push(files::duplicate(&st, &me, &a.id).await?);
+        }
+        if body.trim().is_empty() && files.is_empty() {
+            return Err(AppError::Gone("The files in this message have expired".into()));
+        }
+        sent.push(create_message_full(&st, &me, c, &body, &files, None, None, true).await?.id);
+    }
+    Ok(Json(serde_json::json!({ "forwarded": sent.len(), "message_ids": sent })))
+}
+
 /// Sets (or replaces) my reaction on a message.
 async fn react(
     State(st): State<AppState>,

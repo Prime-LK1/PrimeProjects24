@@ -359,6 +359,37 @@ def run_chat(c):
     r = call("POST", f"/conversations/{dm['id']}/messages", mgr, json={"body": "x", "reply_to_id": hello_id})
     check(r.status_code == 400, "can't reply to a message from another chat")
 
+    print("Forwarding")
+    mention_msg = call("GET", f"/conversations/{main['id']}/messages", sam).json()[-1]   # "Agreed @[Nimal Member](…)"
+    nim_mentions = len([x for x in call("GET", "/notifications", nim).json() if x["kind"] == "mention"])
+    dm_sn = call("POST", "/conversations/direct", sam, json={"user_id": nim_id}).json()
+    r = call("POST", f"/messages/{mention_msg['id']}/forward", sam, json={"conversation_ids": [dm_sn["id"]]})
+    check(r.status_code == 200 and r.json()["forwarded"] == 1, "forward a message to a chat")
+    fwd = call("GET", f"/conversations/{dm_sn['id']}/messages", nim).json()[-1]
+    check(fwd["forwarded"] and fwd["sender"]["id"] == sam_id and fwd["body"] == "Agreed @Nimal Member, see above"
+          and fwd["reply_to"] is None, "the copy is labelled Forwarded, sent by me, mentions as plain text")
+    check(len([x for x in call("GET", "/notifications", nim).json() if x["kind"] == "mention"]) == nim_mentions,
+          "forwarding doesn't notify mentioned people again")
+    # a file: forward to two chats at once; the copies survive deleting the original
+    att = upload(kas, "plan.pdf", b"%PDF-1.4 forward me").json()
+    orig = call("POST", f"/conversations/{main['id']}/messages", kas, json={"body": "", "attachment_ids": [att["id"]]}).json()
+    dm_kn = call("POST", "/conversations/direct", kas, json={"user_id": nim_id}).json()
+    dm_ks = call("POST", "/conversations/direct", kas, json={"user_id": sam_id}).json()
+    r = call("POST", f"/messages/{orig['id']}/forward", kas, json={"conversation_ids": [dm_kn["id"], dm_ks["id"]]})
+    check(r.status_code == 200 and r.json()["forwarded"] == 2, "forward a file to two chats at once")
+    copy = call("GET", f"/conversations/{dm_kn['id']}/messages", nim).json()[-1]
+    check(copy["forwarded"] and len(copy["attachments"]) == 1 and copy["attachments"][0]["id"] != att["id"]
+          and copy["attachments"][0]["file_name"] == "plan.pdf", "files are copied as new attachments")
+    call("DELETE", f"/messages/{orig['id']}", kas)
+    r = call("GET", f"/files/{copy['attachments'][0]['id']}", nim)
+    check(r.status_code == 200 and r.content == b"%PDF-1.4 forward me", "the forwarded file still works after the original is deleted")
+    # destinations I can't write to → nothing is sent anywhere
+    before = len(call("GET", f"/conversations/{dm_kn['id']}/messages", kas).json())
+    r = call("POST", f"/messages/{hello_id}/forward", kas, json={"conversation_ids": [dm_kn["id"], dm_sn["id"]]})
+    check(r.status_code in (403, 404) and len(call("GET", f"/conversations/{dm_kn['id']}/messages", kas).json()) == before,
+          "a chat I'm not in is refused, and nothing is sent")
+    check(call("POST", f"/messages/{hello_id}/forward", kas, json={"conversation_ids": []}).status_code == 400, "at least one chat")
+
     print("Direct chats")
     r = call("POST", "/conversations/direct", mgr, json={"user_id": kas_id})
     dm = r.json()

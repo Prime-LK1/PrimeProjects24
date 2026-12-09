@@ -326,6 +326,28 @@ def run_ui(page, shots, ctx_data):
             page.click(".modal button:has-text('Message')")
             page.wait_for_selector(".modal", state="detached")
             print("  ok  reply with a quote; @mention picked from the list, notified, opens the profile card")
+
+            # forward: tap a message → Forward; pick the main chat + a person with no chat yet
+            page.click(".nav a[data-route=chats]")
+            page.click(".list-item:has-text('Kasun Silva')")
+            page.click(".bubble:has-text('Sent you the draft just now.') .body")
+            page.click(".react-bar button.fwd")
+            page.wait_for_selector(".modal:has-text('Forward message') .fwd-preview:has-text('Sent you the draft just now.')")
+            page.click(".fwd-row:has-text('Prime — Main chat')")
+            page.fill(".modal input.input", "Samanthi")
+            page.wait_for_selector(".fwd-row:has-text('Samanthi')")
+            people = page.locator(".fwd-head:has-text('People')").count()
+            page.click(".fwd-row:has-text('Samanthi')")
+            page.fill(".modal input.input", "")
+            assert page.locator(".modal:has-text('2 selected')").count() == 1
+            page.screenshot(path=f"{shots}/05g-forward.png")
+            page.click(".modal button:has-text('Forward')")
+            page.wait_for_selector(".toast:has-text('Forwarded to 2 chats')")
+            page.click(".list-item:has-text('Prime — Main chat')")
+            page.wait_for_selector(".msg.mine:has-text('Sent you the draft just now.') .fwd-label:has-text('Forwarded')")
+            print(f"  ok  forward a message to a chat and to a person (new direct chat: {bool(people)})")
+            page.click(".list-item:has-text('Kasun Silva')")
+            page.wait_for_selector(".bubble:has-text('Sent you the draft just now.')")
             page.set_input_files(".composer input[type=file]", files=[{"name": "site-photo.png", "mimeType": "image/png",
                                  "buffer": open(os.path.join(UI_DIR, "img", "icon.png"), "rb").read()}])
             page.wait_for_selector(".pending-file.done:has-text('✓ Uploaded')")

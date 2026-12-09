@@ -5,6 +5,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import 'forward_screen.dart';
 import '../widgets/mentions.dart';
 import '../widgets/link_text.dart';
 import '../api.dart';
@@ -220,6 +221,11 @@ class _ChatViewState extends State<ChatView> {
       list = (d?.members ?? []).map((m) => m.user).toList();
     }
     return list.where((u) => !app.isMe(u.id)).toList();
+  }
+
+  void _forward(Message m) {
+    setState(() => reactBarFor = null);
+    Navigator.of(context).push(MaterialPageRoute(builder: (_) => ForwardScreen(message: m)));
   }
 
   void _jumpTo(String id) {
@@ -490,6 +496,7 @@ class _ChatViewState extends State<ChatView> {
           mainAxisSize: MainAxisSize.min,
           children: [
             ListTile(leading: const Icon(Icons.reply), title: const Text('Reply'), onTap: () => Navigator.pop(c, 'reply')),
+            ListTile(leading: const Icon(Icons.shortcut), title: const Text('Forward'), onTap: () => Navigator.pop(c, 'forward')),
             if (mine)
               ListTile(
                 leading: const Icon(Icons.visibility_outlined),
@@ -509,6 +516,7 @@ class _ChatViewState extends State<ChatView> {
     );
     if (!mounted || v == null) return;
     if (v == 'reply') return setState(() => replyTo = m);
+    if (v == 'forward') return _forward(m);
     if (v == 'info') return _messageInfo(m);
     if (v == 'delete') {
       if (await confirm(
@@ -644,6 +652,7 @@ class _ChatViewState extends State<ChatView> {
               ),
             ),
           Container(width: 1, height: 26, margin: const EdgeInsets.symmetric(horizontal: 3), color: Theme.of(context).dividerColor),
+          IconButton(key: const Key('forward-button'), tooltip: 'Forward', icon: const Icon(Icons.shortcut), onPressed: () => _forward(m)),
           IconButton(
             key: const Key('reply-button'),
             tooltip: 'Reply',
@@ -788,6 +797,21 @@ class _ChatViewState extends State<ChatView> {
               Text(
                 m.sender?.fullName ?? '',
                 style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: dark ? const Color(0xFFD98080) : Brand.maroon),
+              ),
+            if (m.forwarded && !m.deleted)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.shortcut, size: 13, color: (fg ?? muted(context)).withValues(alpha: 0.75)),
+                    const SizedBox(width: 3),
+                    Text(
+                      'Forwarded',
+                      style: TextStyle(fontSize: 11.5, fontStyle: FontStyle.italic, color: (fg ?? muted(context)).withValues(alpha: 0.75)),
+                    ),
+                  ],
+                ),
               ),
             if (m.replyTo != null && !m.deleted)
               GestureDetector(

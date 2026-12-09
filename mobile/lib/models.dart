@@ -124,6 +124,7 @@ class Message {
   final bool deleted;
   final List<Reaction> reactions;
   final ReplyPreview? replyTo;
+  final bool forwarded;
   Message.fromJson(Json j)
     : id = j['id'],
       conversationId = j['conversation_id'],
@@ -135,7 +136,8 @@ class Message {
       editedAt = _io(j['edited_at']),
       deleted = j['deleted'] ?? false,
       reactions = (j['reactions'] as List? ?? []).map((e) => Reaction.fromJson(e)).toList(),
-      replyTo = j['reply_to'] == null ? null : ReplyPreview.fromJson(j['reply_to']);
+      replyTo = j['reply_to'] == null ? null : ReplyPreview.fromJson(j['reply_to']),
+      forwarded = j['forwarded'] ?? false;
   bool get isSystem => kind == 'system';
 }
 

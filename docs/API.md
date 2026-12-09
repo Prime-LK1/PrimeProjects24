@@ -119,6 +119,12 @@ main chat → everyone, task chat/description → assignees + viewers.
 `POST /conversations/{id}/messages` accepts `reply_to_id` (a message of the same chat). Messages carry
 `reply_to: {id, sender, body (≤160 chars), attachment, deleted}` or null.
 
+## Forwarding
+`POST /messages/{id}/forward` `{conversation_ids: [...]}` (1–20 chats I can write in) → `{forwarded, message_ids}`.
+Copies are sent by me with `forwarded: true`; the text keeps no mentions (plain `@Name`, nobody notified);
+each file becomes my own copy (own expiry clock; deleting the original doesn't affect it). If any chat
+isn't allowed, nothing is sent. Expired files are skipped (410 if nothing is left).
+
 ## Online status
 Users carry `online` (an app is connected now) and `last_seen_at`. Everyone gets
 `presence {user_id, online, last_seen_at}` when someone's first app connects or last app disconnects.
