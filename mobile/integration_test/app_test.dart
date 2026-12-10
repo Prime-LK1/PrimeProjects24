@@ -11,6 +11,7 @@ import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:prime_mobile/api.dart';
 import 'package:prime_mobile/app_state.dart';
+import 'package:prime_mobile/util.dart' show PersonChip;
 import 'package:prime_mobile/main.dart';
 import 'package:provider/provider.dart';
 
@@ -109,6 +110,12 @@ void main() {
     await tapText(tester, 'Prepare Q1 site budget');
     await waitFor(tester, find.text('supplier-quotes.pdf'));
     await shot('m03-task-detail');
+    // assignee chips open the profile sheet
+    await tester.ensureVisible(find.widgetWithText(PersonChip, 'Nimal Fernando'));
+    await tester.tap(find.widgetWithText(PersonChip, 'Nimal Fernando'));
+    await waitFor(tester, find.text('nimal@prime.lk'));
+    await tester.tapAt(const Offset(200, 60));
+    await settle(tester);
     await tapText(tester, 'Chat');
     await waitFor(tester, find.textContaining('last year'));
     await settle(tester, 800);
@@ -126,8 +133,8 @@ void main() {
     await waitFor(tester, find.textContaining('at least 5 characters'));
     await type(tester, 'Reason for the delay', 'Inspector only available today');
     await tester.tap(find.text('Complete task'));
+    await waitFor(tester, find.text('Completed'));
     await waitFor(tester, find.text('Inspector only available today'));
-    expect(find.text('Completed'), findsWidgets);
     await shot('m05-overdue-completed');
     await back(tester);
     await settle(tester);
@@ -241,6 +248,9 @@ void main() {
     await tester.pump();
     await tester.tap(find.byTooltip('Send'));
     await waitFor(tester, find.text('Will check, @Kasun Silva thanks', findRichText: true));
+    for (var i = 0; i < 50 && find.text('Replying to Kasun Silva').evaluate().isNotEmpty; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     expect(find.text('Replying to Kasun Silva'), findsNothing);
     final sent =
         ((await dio.get('/conversations/$dmId/messages', options: Options(headers: {'Authorization': 'Bearer $kasToken'}))).data as List)
@@ -259,7 +269,7 @@ void main() {
     await settle(tester);
 
     // forward: tap a message → Forward → pick the main chat → send (the original, not the quote of it)
-    await tester.tap(find.byWidgetPredicate((w) => w is Text && w.data == 'Sent you the draft just now.' && w.style?.fontSize == 15));
+    await tester.tap(find.byWidgetPredicate((w) => w is Text && w.data == 'Sent you the draft just now.' && w.style?.fontSize == 16.5));
     await settle(tester);
     await tester.tap(find.byKey(const Key('forward-button')));
     await waitFor(tester, find.text('Forward to…'));
@@ -276,9 +286,49 @@ void main() {
             .last;
     expect(last['forwarded'], isTrue);
     expect(last['body'], 'Sent you the draft just now.');
+
+    // long-press menu: reactions on top, Reply / Forward / Copy; Delete only on my own messages
+    final original = find.byWidgetPredicate((w) => w is Text && w.data == 'Sent you the draft just now.' && w.style?.fontSize == 16.5);
+    await tester.longPress(original);
+    await waitFor(tester, find.byKey(const Key('menu-react-Question')));
+    expect(find.text('Reply'), findsOneWidget);
+    expect(find.text('Forward'), findsOneWidget);
+    expect(find.text('Copy text'), findsOneWidget);
+    expect(find.text('Delete'), findsNothing);
+    await shot('m09f-long-press-menu');
+    await tester.tap(find.byKey(const Key('menu-react-Question')));
+    await waitFor(tester, find.byKey(const Key('chip-Question')));
+    await settle(tester, 800); // let the menu finish closing
+    ScaffoldMessenger.of(tester.element(find.byType(Scaffold).last)).clearSnackBars(); // 'Forwarded…' covers the composer
+    await settle(tester, 400);
+    await type(tester, 'Write a message…', 'Oops, wrong chat');
+    await tester.tap(find.byTooltip('Send'));
+    final oops = find.byWidgetPredicate((w) => w is Text && w.data == 'Oops, wrong chat' && w.style?.fontSize == 16.5);
+    await waitFor(tester, oops);
+    await tester.longPress(oops);
+    await waitFor(tester, find.text('Delete'));
+    expect(find.byKey(const Key('menu-react-Like')), findsOneWidget);
+    expect(find.text('Edit'), findsOneWidget);
+    await tester.tap(find.text('Delete'));
+    await settle(tester);
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await waitFor(tester, find.text('This message was deleted'));
+
+    // names and pictures open the profile sheet: chat header and the sender's picture
+    await tester.tap(find.descendant(of: find.byType(AppBar), matching: find.text('Kasun Silva')));
+    await waitFor(tester, find.text('kasun@prime.lk'));
+    await tester.tapAt(const Offset(200, 60));
+    await settle(tester);
+    expect(find.text('kasun@prime.lk'), findsNothing);
+    await tester.tap(
+      find.byWidgetPredicate((w) => w.key is ValueKey<String> && (w.key as ValueKey<String>).value.startsWith('msg-avatar-')).first,
+    );
+    await waitFor(tester, find.text('kasun@prime.lk'));
+    await tester.tapAt(const Offset(200, 60));
+    await settle(tester);
     await back(tester);
     await settle(tester);
-    debugPrint('ok  live chat, seen ticks, message info, reactions, reply + mention, profile, forward');
+    debugPrint('ok  live chat, seen ticks, message info, reactions, reply + mention, profile, forward, long-press menu, tap names');
 
     // ---------- users, alerts, dark theme ----------
     await tester.tap(find.text('Users'));

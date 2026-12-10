@@ -2,7 +2,7 @@
 // add users, roles, task permissions, activate/deactivate, password resets.
 
 import { post, patch, bus } from "../api.js";
-import { h, clear, avatar, fmtShort, fmtDateTime, ROLE_LABEL, modal, confirmBox, toast, toastError } from "../ui.js";
+import { h, clear, avatar, avatarLink, userLink, fmtShort, fmtDateTime, ROLE_LABEL, modal, confirmBox, toast, toastError } from "../ui.js";
 import { state, can, isMe, loadUsers } from "../app.js";
 
 let tableBody, search, pendingBox;
@@ -55,7 +55,7 @@ function render() {
         Object.entries(ROLE_LABEL).filter(([r]) => can.assignRole(r) || r === u.role).map(([r, label]) => h("option", { value: r, selected: r === u.role }, label)))
       : h("span.role-tag", { class: u.role }, ROLE_LABEL[u.role]);
     return h("tr", { class: u.is_active ? "" : "inactive" },
-      h("td", h("div.row", avatar(u, "sm"), h("span", u.full_name, isMe(u.id) ? h("span.muted.small", " (you)") : ""))),
+      h("td", h("div.row", avatarLink(u, "sm"), h("span", userLink(u), isMe(u.id) ? h("span.muted.small", " (you)") : ""))),
       h("td.small", u.email),
       h("td", roleCell),
       h("td", permissionCell(u, "can_create_tasks", modify)),

@@ -2,6 +2,8 @@
 // ChatScreen wraps ChatView with a header; the task page embeds ChatView directly.
 import 'dart:async';
 
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -81,7 +83,7 @@ class _ChatScreenState extends State<ChatScreen> {
               c.kind == 'direct'
                   ? Stack(
                       children: [
-                        Avatar(c.otherUser, size: 34),
+                        ProfileTap(c.otherUser, child: Avatar(c.otherUser, size: 34)),
                         if (other?.online == true)
                           Positioned(
                             right: 0,
@@ -114,7 +116,10 @@ class _ChatScreenState extends State<ChatScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(c?.name ?? 'Chat', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17)),
+                  ProfileTap(
+                    c?.kind == 'direct' ? c?.otherUser : null,
+                    child: Text(c?.name ?? 'Chat', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 17)),
+                  ),
                   if (sub.isNotEmpty)
                     Text(
                       sub,
@@ -468,6 +473,7 @@ class _ChatViewState extends State<ChatView> {
                 contentPadding: EdgeInsets.zero,
                 leading: Avatar(s.$1, size: 32),
                 title: Text(s.$1.fullName),
+                onTap: () => showProfileSheet(c, s.$1.id, s.$1.fullName),
                 trailing: Text(fmtDateTime(s.$2), style: const TextStyle(fontSize: 12)),
               ),
             if (notSeen.isNotEmpty) ...[
@@ -478,6 +484,7 @@ class _ChatViewState extends State<ChatView> {
                   contentPadding: EdgeInsets.zero,
                   leading: Avatar(u, size: 32),
                   title: Text(u.fullName, style: TextStyle(color: muted(c))),
+                  onTap: () => showProfileSheet(c, u.id, u.fullName),
                 ),
             ],
           ],
@@ -489,32 +496,82 @@ class _ChatViewState extends State<ChatView> {
   Future<void> _messageMenu(Message m) async {
     final mine = app.isMe(m.sender?.id);
     if (m.deleted || m.isSystem) return;
+    final current = _myReaction(m);
+    final plain = plainMentions(m.body);
+    final cs = Theme.of(context).colorScheme;
+    setState(() => reactBarFor = null);
     final v = await showModalBottomSheet<String>(
       context: context,
+      showDragHandle: true,
+      isScrollControlled: true, // size to the options (tall menus would otherwise be cut off)
       builder: (c) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(leading: const Icon(Icons.reply), title: const Text('Reply'), onTap: () => Navigator.pop(c, 'reply')),
-            ListTile(leading: const Icon(Icons.shortcut), title: const Text('Forward'), onTap: () => Navigator.pop(c, 'forward')),
-            if (mine)
-              ListTile(
-                leading: const Icon(Icons.visibility_outlined),
-                title: const Text('Message info (seen by)'),
-                onTap: () => Navigator.pop(c, 'info'),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // reactions first, like the tap bar
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    for (final (e, label) in reactionEmojis)
+                      Semantics(
+                        label: label,
+                        button: true,
+                        child: InkWell(
+                          key: Key('menu-react-$label'),
+                          customBorder: const CircleBorder(),
+                          onTap: () => Navigator.pop(c, 'react:$e'),
+                          child: Container(
+                            width: 54,
+                            height: 54,
+                            alignment: Alignment.center,
+                            decoration: e == current
+                                ? BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: cs.primary.withValues(alpha: 0.12),
+                                    border: Border.all(color: cs.primary, width: 2),
+                                  )
+                                : null,
+                            child: Text(e, style: const TextStyle(fontSize: 30)),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
-            if (mine) ListTile(leading: const Icon(Icons.edit_outlined), title: const Text('Edit'), onTap: () => Navigator.pop(c, 'edit')),
-            if (mine || app.canManageUsers)
-              ListTile(
-                leading: const Icon(Icons.delete_outline, color: Brand.overdue),
-                title: const Text('Delete'),
-                onTap: () => Navigator.pop(c, 'delete'),
-              ),
-          ],
+              const Divider(height: 1),
+              ListTile(leading: const Icon(Icons.reply), title: const Text('Reply'), onTap: () => Navigator.pop(c, 'reply')),
+              ListTile(leading: const Icon(Icons.shortcut), title: const Text('Forward'), onTap: () => Navigator.pop(c, 'forward')),
+              if (plain.isNotEmpty)
+                ListTile(leading: const Icon(Icons.copy_outlined), title: const Text('Copy text'), onTap: () => Navigator.pop(c, 'copy')),
+              if (mine)
+                ListTile(
+                  leading: const Icon(Icons.visibility_outlined),
+                  title: const Text('Message info (seen by)'),
+                  onTap: () => Navigator.pop(c, 'info'),
+                ),
+              if (mine && m.body.isNotEmpty)
+                ListTile(leading: const Icon(Icons.edit_outlined), title: const Text('Edit'), onTap: () => Navigator.pop(c, 'edit')),
+              if (mine || app.canManageUsers)
+                ListTile(
+                  leading: const Icon(Icons.delete_outline, color: Brand.overdue),
+                  title: const Text('Delete', style: TextStyle(color: Brand.overdue)),
+                  onTap: () => Navigator.pop(c, 'delete'),
+                ),
+            ],
+          ),
         ),
       ),
     );
     if (!mounted || v == null) return;
+    if (v.startsWith('react:')) return _react(m, v.substring(6));
+    if (v == 'copy') {
+      await Clipboard.setData(ClipboardData(text: plain));
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Copied')));
+      return;
+    }
     if (v == 'reply') return setState(() => replyTo = m);
     if (v == 'forward') return _forward(m);
     if (v == 'info') return _messageInfo(m);
@@ -731,7 +788,7 @@ class _ChatViewState extends State<ChatView> {
                       Navigator.pop(c);
                       _react(m, r.emoji);
                     }
-                  : null,
+                  : () => showProfileSheet(c, r.user.id, r.user.fullName),
             ),
         ],
       ),
@@ -783,7 +840,7 @@ class _ChatViewState extends State<ChatView> {
       onTap: m.deleted ? null : () => setState(() => reactBarFor = reactBarFor == m.id ? null : m.id),
       child: Container(
         constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.75),
-        padding: const EdgeInsets.fromLTRB(11, 7, 11, 6),
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
         decoration: BoxDecoration(
           color: bg,
           borderRadius: BorderRadius.circular(14),
@@ -794,9 +851,16 @@ class _ChatViewState extends State<ChatView> {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (!mine && !cont && d?.kind != 'direct')
-              Text(
-                m.sender?.fullName ?? '',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: dark ? const Color(0xFFD98080) : Brand.maroon),
+              ProfileTap(
+                m.sender,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 1),
+                  child: Text(
+                    m.sender?.fullName ?? '',
+                    key: Key('sender-${m.id}'),
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: dark ? const Color(0xFFD98080) : Brand.maroon),
+                  ),
+                ),
               ),
             if (m.forwarded && !m.deleted)
               Padding(
@@ -830,13 +894,13 @@ class _ChatViewState extends State<ChatView> {
                     children: [
                       Text(
                         m.replyTo!.sender == null ? '' : (app.isMe(m.replyTo!.sender!.id) ? 'You' : m.replyTo!.sender!.fullName),
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: fg),
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: fg),
                       ),
                       Text(
                         _quoteText(m.replyTo!),
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 12.5, color: fg?.withValues(alpha: 0.85) ?? muted(context)),
+                        style: TextStyle(fontSize: 13.5, color: fg?.withValues(alpha: 0.85) ?? muted(context)),
                       ),
                     ],
                   ),
@@ -850,7 +914,7 @@ class _ChatViewState extends State<ChatView> {
             else if (m.body.isNotEmpty)
               LinkText(
                 m.body,
-                style: TextStyle(color: fg, fontSize: 15, height: 1.3),
+                style: TextStyle(color: fg, fontSize: 16.5, height: 1.35),
                 mentionColor: mine ? Colors.white : null,
               ),
             if (!m.deleted)
@@ -870,7 +934,7 @@ class _ChatViewState extends State<ChatView> {
                   children: [
                     Text(
                       '${m.editedAt != null && !m.deleted ? 'edited · ' : ''}${fmtTime(m.createdAt)}',
-                      style: TextStyle(fontSize: 10.5, color: mine ? Colors.white70 : muted(context)),
+                      style: TextStyle(fontSize: 11, color: mine ? Colors.white70 : muted(context)),
                     ),
                     ?ticks,
                   ],
@@ -888,7 +952,13 @@ class _ChatViewState extends State<ChatView> {
         mainAxisAlignment: mine ? MainAxisAlignment.end : MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          if (!mine) Opacity(opacity: cont ? 0 : 1, child: Avatar(m.sender, size: 26)),
+          if (!mine)
+            Opacity(
+              opacity: cont ? 0 : 1,
+              child: cont
+                  ? Avatar(m.sender, size: 32)
+                  : ProfileTap(m.sender, child: Avatar(m.sender, size: 32, key: Key('msg-avatar-${m.id}'))),
+            ),
           if (!mine) const SizedBox(width: 6),
           Flexible(
             child: Column(
@@ -1135,6 +1205,7 @@ class _MembersScreenState extends State<MembersScreen> {
                   ListTile(
                     leading: Avatar(m.user),
                     title: Text(m.user.fullName + (s.isMe(m.user.id) ? ' (you)' : '')),
+                    onTap: () => showProfileSheet(context, m.user.id, m.user.fullName),
                     subtitle: m.isAdmin && c.kind == 'group' ? const Text('Group admin') : null,
                     trailing: c.canManage && !s.isMe(m.user.id)
                         ? IconButton(

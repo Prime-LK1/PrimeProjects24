@@ -233,6 +233,11 @@ def run_ui(page, shots, ctx_data):
             page.wait_for_selector(".task-head h1:text-is('Prepare tender documents')")
             page.wait_for_selector(".pre a.mention:text-is('@Nimal Fernando')")
             print("  ok  create task from the form")
+            page.click(".people .person.profile-link:has-text('Nimal Fernando')")
+            page.wait_for_selector(".modal:has-text('Profile'):has-text('nimal@prime.lk')")
+            page.keyboard.press("Escape")
+            page.wait_for_selector(".modal", state="detached")
+            print("  ok  task assignee names open the profile card")
 
             # live: an admin adds a user while the manager is signed in → pickers know them without re-login
             call("POST", "/users", ctx_data["boss_token"], json={"email": "dilan@prime.lk", "full_name": "Dilan Latecomer", "role": "member"})
@@ -348,6 +353,46 @@ def run_ui(page, shots, ctx_data):
             print(f"  ok  forward a message to a chat and to a person (new direct chat: {bool(people)})")
             page.click(".list-item:has-text('Kasun Silva')")
             page.wait_for_selector(".bubble:has-text('Sent you the draft just now.')")
+
+            # right-click menu: reactions + Reply / Forward / Copy; Delete only on my own messages
+            page.click(".bubble:has-text('Sent you the draft just now.') .body", button="right")
+            page.wait_for_selector(".menu.ctx .ctx-reacts button:has-text('🤔')")
+            labels = page.locator(".menu.ctx > button").all_inner_texts()
+            assert labels == ["Reply", "Forward", "Copy text"], labels
+            page.screenshot(path=f"{shots}/05h-context-menu.png")
+            page.click(".menu.ctx .ctx-reacts button:has-text('🤔')")
+            page.wait_for_selector(".msg:has-text('Sent you the draft just now.') .react-chip.mine:has-text('🤔')")
+            page.click(".bubble:has-text('Sent you the draft just now.') .body", button="right")
+            page.click(".menu.ctx > button:has-text('Reply')")
+            page.wait_for_selector(".reply-banner:not(.hidden):has-text('Replying to Kasun Silva')")
+            page.keyboard.press("Escape")
+            page.fill(".composer textarea", "Oops, wrong chat")
+            page.keyboard.press("Enter")
+            page.wait_for_selector(".msg.mine .bubble:has-text('Oops, wrong chat')")
+            page.click(".msg.mine .bubble:has-text('Oops, wrong chat') .body", button="right")
+            labels = page.locator(".menu.ctx > button").all_inner_texts()
+            assert labels == ["Reply", "Forward", "Copy text", "Seen by…", "Edit", "Delete"], labels
+            page.click(".menu.ctx > button:has-text('Delete')")
+            page.click(".modal button:has-text('Delete')")
+            page.wait_for_selector(".bubble.deleted")
+            page.keyboard.press("Escape")
+            assert page.locator(".menu.ctx").count() == 0
+            print("  ok  right-click menu: react, reply, forward, copy, delete")
+
+            # names and pictures open the profile card: header name, message avatar, task people
+            page.click(".chat-head h2 .profile-link")
+            page.wait_for_selector(".modal:has-text('Profile'):has-text('kasun@prime.lk')")
+            page.keyboard.press("Escape")
+            page.click(".msg:not(.mine) .avatar.profile-link >> nth=0")
+            page.wait_for_selector(".modal:has-text('Profile'):has-text('kasun@prime.lk')")
+            page.keyboard.press("Escape")
+            page.wait_for_selector(".modal", state="detached")
+            assert page.locator(".list-item.conv .avatar.cv").count() > 0
+            size = page.locator(".list-item.conv .avatar.cv >> nth=0").bounding_box()
+            assert size["width"] >= 46, size
+            fs = page.eval_on_selector(".bubble .body", "e => parseFloat(getComputedStyle(e).fontSize)")
+            assert fs >= 15, fs
+            print("  ok  names/pictures open profiles; bigger chat list pictures and message text")
             page.set_input_files(".composer input[type=file]", files=[{"name": "site-photo.png", "mimeType": "image/png",
                                  "buffer": open(os.path.join(UI_DIR, "img", "icon.png"), "rb").read()}])
             page.wait_for_selector(".pending-file.done:has-text('✓ Uploaded')")

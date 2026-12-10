@@ -412,3 +412,33 @@ a.mention:hover { text-decoration: underline; }
 .fwd-row.on { background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--brand); }
 .fwd-row input { accent-color: var(--brand); width: 16px; height: 16px; flex: none; }
 .fwd-row .grow { min-width: 0; }
+
+/* ---------- names & pictures that open a profile ---------- */
+.profile-link { cursor: pointer; }
+span.profile-link:not(.person):not(.avatar):hover { text-decoration: underline; }
+.person.profile-link:hover { background: var(--border); }
+.avatar.profile-link:hover { box-shadow: 0 0 0 2px var(--brand); }
+
+/* ---------- bigger chat list & message text ---------- */
+.list-item.conv { padding: 12px 14px; }
+.list-item.conv .title { font-size: 15px; }
+.list-item.conv .preview { font-size: 13.5px; }
+.avatar.cv { width: 48px; height: 48px; font-size: 17px; }
+.avatar.msg { width: 34px; height: 34px; font-size: 12.5px; }
+.bubble { padding: 8px 13px; }
+.bubble .body { font-size: 15.5px; line-height: 1.45; }
+.bubble .who { font-size: 13px; }
+.bubble .time { font-size: 11px; }
+.quote .qwho { font-size: 13px; }
+.quote .qtext { font-size: 13.5px; }
+
+/* ---------- right-click menu ---------- */
+.menu.ctx { min-width: 210px; padding: 6px; }
+.menu.ctx button { display: flex; align-items: center; gap: 10px; color: var(--text); }
+.menu.ctx button svg { opacity: .75; flex: none; }
+.menu.ctx button.danger { color: var(--st-overdue); }
+.menu.ctx button.danger svg { opacity: 1; }
+.ctx-reacts { display: flex; justify-content: space-between; gap: 2px; padding: 2px 2px 6px; margin-bottom: 4px; border-bottom: 1px solid var(--border); }
+.menu.ctx .ctx-reacts button { width: 42px; height: 42px; padding: 0; justify-content: center; border-radius: 50%; font-size: 23px; line-height: 1; transition: transform .1s; }
+.menu.ctx .ctx-reacts button:hover { transform: scale(1.18); background: var(--surface-3); }
+.menu.ctx .ctx-reacts button.on { background: var(--surface-3); box-shadow: inset 0 0 0 2px var(--brand); }

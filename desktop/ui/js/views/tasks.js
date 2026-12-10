@@ -3,7 +3,7 @@
 import { attachMentions } from "./mentions.js";
 import { get, post, patch, put, del, upload, bus } from "../api.js";
 import {
-  h, clear, icon, avatar, person, fmtDateTime, fmtRelative, fmtSize, toLocalInput, statusBadge, prioTag,
+  h, clear, icon, avatar, avatarLink, person, userLink, fmtDateTime, fmtRelative, fmtSize, toLocalInput, statusBadge, prioTag,
   STATUS_LABEL, PRIORITY_LABEL, modal, confirmBox, popupMenu, toast, toastError, debounce, richText,
 } from "../ui.js";
 import { state, can, go, isMe, activeUsers } from "../app.js";
@@ -87,7 +87,7 @@ function renderList() {
   clear(listEl, tasks.length ? tasks.map((t) => h("a.list-item", { href: "#/tasks/" + t.id, class: t.id === openId ? "active" : "" },
     h("div.row", h("span.title.grow.ellipsis", t.title), statusBadge(t.status)),
     h("div.row", { style: { marginTop: "6px" } }, prioTag(t.priority), deadlineText(t), h("span.grow"),
-      h("div.avatars", t.assignees.slice(0, 4).map((u) => avatar(u, "sm"))))))
+      h("div.avatars", t.assignees.slice(0, 4).map((u) => avatarLink(u, "sm"))))))
     : h("div.empty", h("div.big", "✓"), statusFilter || searchEl.value ? "No tasks match these filters." : "No tasks here yet."));
 }
 
@@ -167,7 +167,7 @@ function fillDetail(head, info) {
       h("span.dot", { style: { background: `var(--st-${c.to_status})` } }),
       h("div.grow",
         h("div", c.from_status ? `${STATUS_LABEL[c.from_status]} → ` : "Created as ", h("b", STATUS_LABEL[c.to_status])),
-        h("div.small.muted", (c.changed_by ? c.changed_by.full_name : "System (deadline passed)") + " · " + fmtDateTime(c.created_at)),
+        h("div.small.muted", c.changed_by ? userLink(c.changed_by) : "System (deadline passed)", " · " + fmtDateTime(c.created_at)),
         c.reason ? h("div.small.pre", "“" + c.reason + "”") : null))))));
 }
 
@@ -176,7 +176,7 @@ function taskFile(a) {
   return h("div.file", { class: a.expired ? "expired" : "", style: { maxWidth: "100%" } },
     h("div.ico", (a.file_name.split(".").pop() || "file").slice(0, 4)),
     h("div.grow", h("div.ellipsis", { title: a.file_name }, a.file_name),
-      h("div.small.muted", `${fmtSize(a.size_bytes)} · ${a.uploader.full_name}`),
+      h("div.small.muted", `${fmtSize(a.size_bytes)} · `, userLink(a.uploader)),
       a.expired ? h("div.warn", "Expired — deleted from server") : a.expires_at ? h("div.warn", "Auto-deletes " + fmtRelative(a.expires_at)) : null),
     a.expired ? null : h("button.btn.ghost.sm.icon", { title: "Download", onclick: () => download(a) }, icon("download", 16)),
     canRemove ? h("button.btn.ghost.sm.icon", { title: "Remove", onclick: async () => {

@@ -32,6 +32,8 @@ export function mount(main, params) {
   const f = () => renderList();
   bus.addEventListener("convs-changed", f);
   offs.push(() => bus.removeEventListener("convs-changed", f));
+  bus.addEventListener("presence", f);                      // online dots
+  offs.push(() => bus.removeEventListener("presence", f));
   loadConvs().catch(toastError);
   update(params);
 }
@@ -72,14 +74,15 @@ function renderList() {
   if (!listEl) return;
   const q = search.value.trim().toLowerCase();
   const items = state.convs.filter((c) => (filter === "all" || c.kind === filter || (filter === "group" && c.kind === "main")) && (!q || c.name.toLowerCase().includes(q)));
-  clear(listEl, items.length ? items.map((c) => h("a.list-item", {
+  clear(listEl, items.length ? items.map((c) => h("a.list-item.conv", {
     href: "#/chats/" + c.id,
     class: (c.id === openId ? "active " : "") + (c.unread_count ? "unread" : ""),
   }, h("div.row", { style: { gap: "10px" } },
-    c.kind === "direct" ? avatar(c.other_user) : h("span.avatar", { style: { background: c.kind === "task" ? "#555" : "var(--brand)" } }, c.kind === "main" ? "P" : c.kind === "task" ? "T" : "#"),
+    c.kind === "direct" ? h("span.av-wrap", avatar(c.other_user, "cv"), state.usersById.get(c.other_user?.id)?.online ? h("span.online-dot", { title: "Active now" }) : null)
+      : h("span.avatar.cv", { style: { background: c.kind === "task" ? "#555" : "var(--brand)" } }, c.kind === "main" ? "P" : c.kind === "task" ? "T" : "#"),
     h("div.grow",
       h("div.row", h("span.title.grow.ellipsis", c.name), h("span.small.muted", fmtShort(c.last_activity_at))),
-      h("div.row", h("span.small.muted.grow.ellipsis", preview(c)),
+      h("div.row", h("span.preview.muted.grow.ellipsis", preview(c)),
         c.muted ? h("span.muted", { title: "Muted" }, icon("bellOff", 14)) : null,
         c.unread_count && c.id !== openId ? h("span.badge", c.unread_count) : null)))))
     : h("div.empty", q ? "No chats match your search." : "No chats yet."));

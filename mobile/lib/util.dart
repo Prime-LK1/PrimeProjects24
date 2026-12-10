@@ -9,6 +9,7 @@ import 'api.dart';
 import 'app_state.dart';
 import 'models.dart';
 import 'theme.dart';
+import 'widgets/mentions.dart' show ProfileTap;
 
 const roleLabel = {'super_admin': 'Super Admin', 'admin': 'Admin', 'manager': 'Manager', 'member': 'Member'};
 const statusLabel = {'pending': 'Pending', 'ongoing': 'Ongoing', 'overdue': 'Overdue', 'completed': 'Completed'};
@@ -167,16 +168,19 @@ class PersonChip extends StatelessWidget {
   final UserRef user;
   const PersonChip(this.user, {super.key});
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.fromLTRB(2, 2, 10, 2),
-    decoration: BoxDecoration(color: surface3(context), borderRadius: BorderRadius.circular(16)),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Avatar(user, size: 24),
-        const SizedBox(width: 6),
-        Text(user.fullName, style: const TextStyle(fontSize: 13)),
-      ],
+  Widget build(BuildContext context) => ProfileTap(
+    user,
+    child: Container(
+      padding: const EdgeInsets.fromLTRB(2, 2, 10, 2),
+      decoration: BoxDecoration(color: surface3(context), borderRadius: BorderRadius.circular(16)),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Avatar(user, size: 24),
+          const SizedBox(width: 6),
+          Text(user.fullName, style: const TextStyle(fontSize: 13)),
+        ],
+      ),
     ),
   );
 }

@@ -217,12 +217,13 @@ export function showProfile(uid, fallbackName = "") {
       u.last_login_at ? row("Last seen", new Date(u.last_login_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })) : null)),
     buttons, { width: 380 });
 }
+// @mentions and any name/picture marked .profile-link open the profile card.
 document.addEventListener("click", (e) => {
-  const m = e.target.closest?.("a.mention");
-  if (!m) return;
+  const m = e.target.closest?.("a.mention, .profile-link");
+  if (!m?.dataset.uid) return;
   e.preventDefault();
   e.stopPropagation();
-  showProfile(m.dataset.uid, m.textContent.replace(/^@/, ""));
+  showProfile(m.dataset.uid, m.classList.contains("mention") ? m.textContent.replace(/^@/, "") : m.textContent);
 }, true);
 
 // Links in messages and descriptions open in the user's browser, never inside the app.

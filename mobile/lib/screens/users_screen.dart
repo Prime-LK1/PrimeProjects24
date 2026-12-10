@@ -8,6 +8,7 @@ import '../app_state.dart';
 import '../models.dart';
 import '../theme.dart';
 import '../util.dart';
+import '../widgets/mentions.dart' show ProfileTap;
 
 class UsersScreen extends StatefulWidget {
   final bool standalone; // opened from a notification (has a back button)
@@ -113,7 +114,7 @@ class _UsersScreenState extends State<UsersScreen> {
                           const Divider(),
                           Row(
                             children: [
-                              Avatar(u.ref, size: 32),
+                              ProfileTap(u.ref, child: Avatar(u.ref, size: 32)),
                               const SizedBox(width: 10),
                               Expanded(
                                 child: Column(
@@ -151,7 +152,10 @@ class _UsersScreenState extends State<UsersScreen> {
             for (final u in list)
               ListTile(
                 tileColor: Theme.of(context).colorScheme.surface,
-                leading: Opacity(opacity: u.isActive ? 1 : 0.5, child: Avatar(u.ref)),
+                leading: ProfileTap(
+                  u.ref,
+                  child: Opacity(opacity: u.isActive ? 1 : 0.5, child: Avatar(u.ref)),
+                ),
                 title: Text(u.fullName + (s.isMe(u.id) ? ' (you)' : ''), style: TextStyle(color: u.isActive ? null : muted(context))),
                 subtitle: Text(
                   '${roleLabel[u.role]} · ${!u.isActive

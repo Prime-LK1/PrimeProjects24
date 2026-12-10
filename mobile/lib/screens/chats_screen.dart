@@ -176,16 +176,39 @@ class _ChatsScreenState extends State<ChatsScreen> {
                   : ListView.separated(
                       padding: const EdgeInsets.only(bottom: 90),
                       itemCount: items.length,
-                      separatorBuilder: (_, _) => const Divider(height: 1, indent: 72),
+                      separatorBuilder: (_, _) => const Divider(height: 1, indent: 82),
                       itemBuilder: (_, i) {
                         final c = items[i];
+                        final online = c.kind == 'direct' && (s.userById(c.otherUser?.id ?? '')?.online ?? false);
                         return ListTile(
+                          key: Key('chat-tile-${c.id}'),
                           tileColor: Theme.of(context).colorScheme.surface,
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+                          minVerticalPadding: 10,
+                          horizontalTitleGap: 14,
                           leading: c.kind == 'direct'
-                              ? Avatar(c.otherUser, size: 44)
+                              ? Stack(
+                                  children: [
+                                    Avatar(c.otherUser, size: 54),
+                                    if (online)
+                                      Positioned(
+                                        right: 1,
+                                        bottom: 1,
+                                        child: Container(
+                                          width: 13,
+                                          height: 13,
+                                          decoration: BoxDecoration(
+                                            color: const Color(0xFF31A24C),
+                                            shape: BoxShape.circle,
+                                            border: Border.all(color: Theme.of(context).colorScheme.surface, width: 2),
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                )
                               : Avatar(
                                   null,
-                                  size: 44,
+                                  size: 54,
                                   text: c.kind == 'main'
                                       ? 'P'
                                       : c.kind == 'task'
@@ -200,7 +223,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                                   c.name,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontWeight: c.unreadCount > 0 ? FontWeight.w700 : FontWeight.w600),
+                                  style: TextStyle(fontSize: 16.5, fontWeight: c.unreadCount > 0 ? FontWeight.w700 : FontWeight.w600),
                                 ),
                               ),
                               Text(fmtShort(c.lastActivityAt), style: TextStyle(fontSize: 12, color: muted(context))),
@@ -208,7 +231,17 @@ class _ChatsScreenState extends State<ChatsScreen> {
                           ),
                           subtitle: Row(
                             children: [
-                              Expanded(child: Text(_preview(s, c), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                              Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.only(top: 3),
+                                  child: Text(
+                                    _preview(s, c),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(fontSize: 14),
+                                  ),
+                                ),
+                              ),
                               if (c.muted) Icon(Icons.notifications_off_outlined, size: 15, color: muted(context)),
                               const SizedBox(width: 4),
                               Badge2(c.unreadCount),

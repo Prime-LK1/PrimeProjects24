@@ -12,6 +12,7 @@ import '../live.dart';
 import '../models.dart';
 import '../theme.dart';
 import '../util.dart';
+import '../widgets/mentions.dart' show ProfileTap;
 import '../widgets/file_widgets.dart';
 import '../widgets/user_picker.dart';
 import 'chat_view.dart';
@@ -284,7 +285,17 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> with SingleTickerPr
         if (t.completedBy != null)
           meta(
             'Completed by',
-            Text('${t.completedBy!.fullName} · ${fmtDateTime(t.completedAt ?? 0)}', style: const TextStyle(fontSize: 13)),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 6,
+                children: [
+                  PersonChip(t.completedBy!),
+                  Text(fmtDateTime(t.completedAt ?? 0), style: const TextStyle(fontSize: 12.5)),
+                ],
+              ),
+            ),
           ),
         if (t.overdueReason != null) ...[
           const SizedBox(height: 10),
@@ -366,9 +377,12 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> with SingleTickerPr
                           ],
                         ),
                       ),
-                      Text(
-                        '${h.changedBy?.fullName ?? 'System (deadline passed)'} · ${fmtDateTime(h.createdAt)}',
-                        style: TextStyle(fontSize: 12, color: muted(context)),
+                      ProfileTap(
+                        h.changedBy,
+                        child: Text(
+                          '${h.changedBy?.fullName ?? 'System (deadline passed)'} · ${fmtDateTime(h.createdAt)}',
+                          style: TextStyle(fontSize: 12, color: muted(context)),
+                        ),
                       ),
                       if (h.reason != null) Text('“${h.reason}”', style: const TextStyle(fontSize: 12.5)),
                     ],

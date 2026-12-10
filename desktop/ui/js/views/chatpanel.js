@@ -2,7 +2,7 @@
 // Used by the Chats page and inside each task.
 
 import { session, get, post, patch, put, del, upload, fileUrl, bus } from "../api.js";
-import { h, clear, icon, avatar, fmtLastSeen, fmtTime, fmtDay, fmtSize, fmtRelative, fmtDateTime, toast, toastError, modal, confirmBox, debounce, richText } from "../ui.js";
+import { h, clear, icon, avatar, avatarLink, userLink, contextMenu, fmtLastSeen, fmtTime, fmtDay, fmtSize, fmtRelative, fmtDateTime, toast, toastError, modal, confirmBox, debounce, richText } from "../ui.js";
 import { attachMentions, plainMentions } from "./mentions.js";
 import { forwardDialog } from "./forward.js";
 import { sendLive } from "../live.js";
@@ -226,7 +226,7 @@ export function chatPanel(convId, opts = {}) {
   function whoReacted(m) {
     const list = m.reactions || [];
     modal("Reactions", h("div.col", { style: { gap: "6px" } },
-      list.map((r) => h("div.row", avatar(r.user, "sm"), h("span.grow", isMe(r.user.id) ? "You" : r.user.full_name),
+      list.map((r) => h("div.row", avatarLink(r.user, "sm"), h("span.grow", userLink(r.user, isMe(r.user.id) ? "You" : r.user.full_name)),
         h("span", { style: { fontSize: "20px" }, title: REACTIONS.find(([e]) => e === r.emoji)?.[1] }, r.emoji)))),
       [{ label: "Close" }], { width: 360 });
   }
@@ -237,7 +237,7 @@ export function chatPanel(convId, opts = {}) {
     const cont = prev && prev.kind !== "system" && prev.sender?.id === m.sender?.id && m.created_at - prev.created_at < 5 * 60_000
       && fmtDay(prev.created_at) === fmtDay(m.created_at);
     const bubble = h("div.bubble", { class: m.deleted ? "deleted" : "" },
-      !mine && !cont && detail?.summary?.kind !== "direct" ? h("div.who", m.sender?.full_name) : null,
+      !mine && !cont && detail?.summary?.kind !== "direct" ? h("div.who", userLink(m.sender)) : null,
       m.forwarded && !m.deleted ? h("div.fwd-label", icon("forward", 12), "Forwarded") : null,
       m.reply_to && !m.deleted ? h("div.quote", { title: "Go to the original message", onclick: (ev) => { ev.stopPropagation(); jumpTo(m.reply_to.id); } },
         h("div.qwho", m.reply_to.sender ? (isMe(m.reply_to.sender.id) ? "You" : m.reply_to.sender.full_name) : ""),
@@ -255,6 +255,14 @@ export function chatPanel(convId, opts = {}) {
       canDelete ? h("button.btn.ghost.sm.icon", { title: "Delete", onclick: () => deleteMessage(m) }, icon("trash", 14)) : null) : null;
     const wrap = h("div.bubble-wrap", bubble, m.deleted ? null : reactionChips(m), !m.deleted && barFor === m.id ? reactBar(m) : null);
     if (!m.deleted) {
+      bubble.addEventListener("contextmenu", (ev) => {
+        // keep the normal menu for links and text selections
+        if (ev.target.closest("a") || String(window.getSelection?.() || "").trim()) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        closeReactBar();
+        messageMenu(m, ev.clientX, ev.clientY);
+      });
       bubble.classList.add("reactable");
       bubble.addEventListener("click", (ev) => {
         // not when clicking a link, file, image or button, or after selecting text
@@ -263,7 +271,25 @@ export function chatPanel(convId, opts = {}) {
         toggleReactBar(m, wrap);
       });
     }
-    return h("div.msg", { class: (mine ? "mine " : "") + (cont ? "cont" : "") }, mine ? null : avatar(m.sender, "sm"), wrap, actions);
+    return h("div.msg", { class: (mine ? "mine " : "") + (cont ? "cont" : "") }, mine ? null : avatarLink(m.sender, "msg"), wrap, actions);
+  }
+
+  /** Right-click menu: reactions on top, then Reply / Forward / Copy / … / Delete. */
+  function messageMenu(m, x, y) {
+    const mine = isMe(m.sender?.id);
+    const current = myReaction(m);
+    const plain = plainMentions(m.body || "");
+    contextMenu(x, y, {
+      reactions: REACTIONS.map(([e, label]) => ({ emoji: e, label: e === current ? `${label} — click to remove` : label, on: e === current, onClick: () => react(m, e) })),
+      items: [
+        { label: "Reply", icon: "reply", onClick: () => startReply(m) },
+        { label: "Forward", icon: "forward", onClick: () => forwardDialog(m) },
+        plain ? { label: "Copy text", icon: "copy", onClick: () => navigator.clipboard.writeText(plain).then(() => toast("Copied")) } : null,
+        mine ? { label: "Seen by…", icon: "eye", onClick: () => messageInfo(m) } : null,
+        mine && m.body ? { label: "Edit", icon: "edit", onClick: () => editMessage(m) } : null,
+        mine || can.manageUsers() ? { label: "Delete", icon: "trash", danger: true, onClick: () => deleteMessage(m) } : null,
+      ],
+    });
   }
 
   function renderAll(keepScroll) {
@@ -331,10 +357,10 @@ export function chatPanel(convId, opts = {}) {
     await modal("Message info", h("div.col", { style: { gap: "14px" } },
       h("div.reason-box", { style: { borderLeftColor: "var(--brand)" } }, h("div.pre", preview), h("div.small.muted", "Sent " + fmtDateTime(m.created_at))),
       h("div", h("div.section-title", `Seen by (${r.seen.length})`),
-        r.seen.length ? h("div.col", { style: { gap: "6px" } }, r.seen.map((s) => h("div.row", avatar(s.user, "sm"), h("span.grow", s.user.full_name), h("span.small.muted", fmtDateTime(s.seen_at)))))
+        r.seen.length ? h("div.col", { style: { gap: "6px" } }, r.seen.map((s) => h("div.row", avatarLink(s.user, "sm"), h("span.grow", userLink(s.user)), h("span.small.muted", fmtDateTime(s.seen_at)))))
           : h("div.small.muted", "Nobody has seen it yet.")),
       r.not_seen.length ? h("div", h("div.section-title", `Not seen yet (${r.not_seen.length})`),
-        h("div.col", { style: { gap: "6px" } }, r.not_seen.map((u) => h("div.row", avatar(u, "sm"), h("span.grow.muted", u.full_name))))) : null),
+        h("div.col", { style: { gap: "6px" } }, r.not_seen.map((u) => h("div.row", avatarLink(u, "sm"), h("span.grow.muted", userLink(u)))))) : null),
       [{ label: "Close" }], { width: 440 });
   }
   const rerenderReceipts = debounce(() => renderAll(true), 250);
@@ -388,8 +414,8 @@ export function chatPanel(convId, opts = {}) {
         : other?.last_seen_at ? h("span.presence", "Last seen " + fmtLastSeen(other.last_seen_at)) : "Direct chat")
       : h("span", base, onlineCount ? h("span.presence.on", ` · ${onlineCount} online`) : null);
     clear(headEl,
-      s.kind === "direct" ? h("span.av-wrap", avatar(s.other_user, "lg"), other?.online ? h("span.online-dot", { title: "Active now" }) : null) : h("span.avatar.lg", { style: { background: "var(--brand)" } }, s.kind === "main" ? "P" : s.kind === "task" ? "T" : "#"),
-      h("div.grow", h("h2.ellipsis", s.name), h("div.small.muted", sub)),
+      s.kind === "direct" ? h("span.av-wrap", avatarLink(s.other_user, "lg"), other?.online ? h("span.online-dot", { title: "Active now" }) : null) : h("span.avatar.lg", { style: { background: "var(--brand)" } }, s.kind === "main" ? "P" : s.kind === "task" ? "T" : "#"),
+      h("div.grow", h("h2.ellipsis", s.kind === "direct" && s.other_user ? userLink(s.other_user, s.name) : s.name), h("div.small.muted", sub)),
       s.kind === "task" && s.task_id ? h("a.btn.sm", { href: "#/tasks/" + s.task_id }, "Open task") : null,
       s.is_member ? h("button.btn.ghost.icon", { title: s.muted ? "Unmute notifications" : "Mute notifications", onclick: toggleMute }, icon(s.muted ? "bellOff" : "bell")) : null,
       s.kind === "group" || s.kind === "main" || s.kind === "task" ? h("button.btn.ghost.icon", { title: "Members", onclick: membersDialog }, icon("users")) : null);
@@ -407,7 +433,7 @@ export function chatPanel(convId, opts = {}) {
     const manage = d.can_manage;
     const list = h("div.col", d.members.map((m) => {
       const row = h("div.row",
-        avatar(m.user, "sm"), h("span.grow", m.user.full_name, m.is_admin && d.summary.kind === "group" ? h("span.muted.small", "  · group admin") : ""),
+        avatarLink(m.user, "sm"), h("span.grow", userLink(m.user), m.is_admin && d.summary.kind === "group" ? h("span.muted.small", "  · group admin") : ""),
         manage && !isMe(m.user.id) ? h("button.btn.sm.danger", { onclick: async () => {
           try { await del(`/conversations/${convId}/members/${m.user.id}`); row.remove(); } catch (e) { toastError(e); }
         } }, "Remove") : null);

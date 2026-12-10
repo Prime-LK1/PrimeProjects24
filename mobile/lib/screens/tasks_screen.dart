@@ -9,6 +9,7 @@ import '../app_state.dart';
 import '../live.dart';
 import '../models.dart';
 import '../util.dart';
+import '../widgets/mentions.dart' show ProfileTap;
 import 'task_detail_screen.dart';
 import 'reports_screen.dart';
 import 'task_form.dart';
@@ -238,7 +239,11 @@ class _TaskTile extends StatelessWidget {
                     ),
                   ),
                 ),
-                for (final u in t.assignees.take(3)) Padding(padding: const EdgeInsets.only(left: 2), child: Avatar(u, size: 22)),
+                for (final u in t.assignees.take(3))
+                  Padding(
+                    padding: const EdgeInsets.only(left: 2),
+                    child: ProfileTap(u, child: Avatar(u, size: 24)),
+                  ),
               ],
             ),
           ],

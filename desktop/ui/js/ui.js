@@ -101,6 +101,27 @@ export function popupMenu(anchor, items) {
   }), 0);
 }
 
+/** Menu at the mouse position (right-click). opts.reactions: a row of emoji buttons on top;
+ *  opts.items: [{label, icon, danger, onClick}] (null entries are skipped). */
+export function contextMenu(x, y, { reactions = [], items = [] }) {
+  document.querySelectorAll(".menu").forEach((m) => m.remove());
+  const close = () => { menu.remove(); document.removeEventListener("mousedown", outside, true); document.removeEventListener("keydown", esc, true); window.removeEventListener("blur", close); };
+  const run = (fn) => (e) => { e.stopPropagation(); close(); fn(); };
+  const menu = h("div.menu.ctx", { role: "menu" },
+    reactions.length ? h("div.ctx-reacts", reactions.map((r) => h("button", { class: r.on ? "on" : "", title: r.label, onclick: run(r.onClick) }, r.emoji))) : null,
+    items.filter(Boolean).map((it) => h("button", { class: it.danger ? "danger" : "", onclick: run(it.onClick) }, it.icon ? icon(it.icon, 16) : null, h("span", it.label))));
+  menu.style.visibility = "hidden";
+  document.body.append(menu);
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.max(4, Math.min(x, innerWidth - r.width - 8)) + "px";
+  menu.style.top = Math.max(4, y + r.height > innerHeight - 8 ? y - r.height : y) + "px";
+  menu.style.visibility = "";
+  const outside = (e) => { if (!menu.contains(e.target)) close(); };
+  const esc = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+  setTimeout(() => { document.addEventListener("mousedown", outside, true); document.addEventListener("keydown", esc, true); window.addEventListener("blur", close); }, 0);
+  return menu;
+}
+
 // ---------- formatting ----------
 export function initials(name = "") {
   const p = name.trim().split(/\s+/);
@@ -141,7 +162,18 @@ export function avatar(user, size = "") {
   if (user?.id) { el.dataset.uid = user.id; paintAvatar(el, user.id); }
   return el;
 }
-export const person = (u) => h("span.person", avatar(u, "sm"), u.full_name);
+/** Name (and picture) that opens the person's profile when clicked. */
+export function userLink(u, label) {
+  if (!u?.id) return h("span", label ?? u?.full_name ?? "");
+  return h("span.profile-link", { "data-uid": u.id, title: "View profile" }, label ?? u.full_name);
+}
+/** Avatar that opens the person's profile when clicked. */
+export function avatarLink(u, size = "") {
+  const a = avatar(u, size);
+  if (u?.id) { a.classList.add("profile-link"); a.title = (u.full_name || "") + " — view profile"; }
+  return a;
+}
+export const person = (u) => h("span.person.profile-link", { "data-uid": u.id, title: "View profile" }, avatar(u, "sm"), u.full_name);
 
 /** "just now", "5 min ago", "today at 10:30", "yesterday at 18:05", "3 Dec" (for last seen). */
 export function fmtLastSeen(ms) {
@@ -220,6 +252,7 @@ const ICONS = {
   forward: '<path d="M15 17l5-5-5-5"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5M12 15V3"/>',
   edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
   trash: '<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>',
 };

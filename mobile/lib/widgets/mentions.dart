@@ -136,6 +136,19 @@ class _MentionSuggestionsState extends State<MentionSuggestions> {
   }
 }
 
+/// Makes a name or picture open that person's profile sheet when tapped.
+class ProfileTap extends StatelessWidget {
+  final UserRef? user;
+  final Widget child;
+  const ProfileTap(this.user, {super.key, required this.child});
+  @override
+  Widget build(BuildContext context) {
+    final u = user;
+    if (u == null) return child;
+    return GestureDetector(behavior: HitTestBehavior.opaque, onTap: () => showProfileSheet(context, u.id, u.fullName), child: child);
+  }
+}
+
 /// Profile sheet for a person: picture, name, role, email; "Message" opens a direct chat.
 Future<void> showProfileSheet(BuildContext context, String userId, String fallbackName) {
   final s = context.read<AppState>();
