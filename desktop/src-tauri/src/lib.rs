@@ -9,7 +9,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, UserAttentionType, WindowEvent,
 };
-use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::AsyncWriteExt;
 
@@ -21,6 +21,59 @@ fn show_main(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+}
+
+// ---------- start with the computer ----------
+// The app's own setting (autostart.json in the app's config folder) is the source of truth.
+// It is ON by default. On every launch the system entry (Windows registry "Run" key,
+// macOS LaunchAgent, Linux ~/.config/autostart) is written again for the program's
+// current location, so it keeps working after updates, a moved install or a new
+// AppImage file name. Turning it off in Settings removes the entry and is remembered.
+
+fn autostart_pref_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("autostart.json"))
+}
+
+fn autostart_wanted(app: &AppHandle) -> bool {
+    autostart_pref_file(app)
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v.get("enabled").and_then(|e| e.as_bool()))
+        .unwrap_or(true)
+}
+
+fn save_autostart_pref(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let f = autostart_pref_file(app).ok_or("no config folder")?;
+    if let Some(dir) = f.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&f, serde_json::json!({ "enabled": enabled }).to_string()).map_err(|e| e.to_string())
+}
+
+fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let al = app.autolaunch();
+    let res = if enabled {
+        // drop any old entry first (it may point at an old location), then register this one
+        let _ = al.disable();
+        al.enable()
+    } else {
+        al.disable()
+    };
+    res.map_err(|e| format!("Couldn't change start-with-computer: {e}"))
+}
+
+/// Current state for the Settings switch.
+#[tauri::command]
+fn get_autostart(app: AppHandle) -> bool {
+    autostart_wanted(&app) && app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+/// Settings switch.
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    apply_autostart(&app, enabled)?;
+    save_autostart_pref(&app, enabled)?;
+    Ok(enabled)
 }
 
 /// Picks `name`, or `name (2)`, `name (3)`… so existing downloads are never overwritten.
@@ -134,7 +187,9 @@ pub fn run() {
             show_in_folder,
             set_unread,
             request_attention,
-            show_window
+            show_window,
+            get_autostart,
+            set_autostart
         ])
         .setup(move |app| {
             let open = MenuItem::with_id(app, "open", "Open PrimeProjects24", true, None::<&str>)?;
@@ -157,9 +212,23 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            // Started with the computer → stay in the tray; otherwise show the window.
-            if !started_hidden {
-                show_main(app.handle());
+            // Keep the start-with-computer entry in line with the setting (on by default).
+            let handle = app.handle().clone();
+            let wanted = autostart_wanted(&handle);
+            if let Err(e) = apply_autostart(&handle, wanted) {
+                eprintln!("{e}");
+            }
+            if autostart_pref_file(&handle).is_some_and(|f| !f.exists()) {
+                let _ = save_autostart_pref(&handle, wanted);
+            }
+
+            // Started with the computer → open minimised on the taskbar/Dock (visible, out of the way);
+            // otherwise show the window.
+            show_main(app.handle());
+            if started_hidden {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.minimize();
+                }
             }
             Ok(())
         })

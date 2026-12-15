@@ -70,7 +70,7 @@ export function mount(main) {
     h("div.card.col", { style: { gap: "12px" } },
       h("h3", "Desktop"),
       h("label.check", notifyBox, "Show desktop notifications for new messages, assigned tasks and status changes"),
-      h("label.check", autoBox, "Start PrimeProjects24 when the computer starts (runs in the tray)"),
+      h("label.check", autoBox, "Start PrimeProjects24 when the computer starts (opens minimised)"),
       h("div.small.muted", "Closing the window keeps PrimeProjects24 running in the system tray so you still get notifications. Use Quit in the tray menu to exit.")),
     h("div.card.col", { style: { gap: "12px" } },
       h("h3", "Change password"),

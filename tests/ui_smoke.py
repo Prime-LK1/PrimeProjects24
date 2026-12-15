@@ -354,6 +354,20 @@ def run_ui(page, shots, ctx_data):
             page.click(".list-item:has-text('Kasun Silva')")
             page.wait_for_selector(".bubble:has-text('Sent you the draft just now.')")
 
+            # hovering a message must not resize or move it (the action buttons keep their space)
+            sel = ".msg:not(.mine):has-text('Sent you the draft just now.') .bubble"
+            page.mouse.move(5, 5)
+            page.wait_for_timeout(200)
+            before = page.locator(sel).bounding_box()
+            reserved = page.locator(".msg:not(.mine):has-text('Sent you the draft just now.') .msg-actions").bounding_box()
+            assert reserved and reserved["width"] > 40, reserved   # space kept even when hidden
+            page.hover(sel)
+            page.wait_for_timeout(200)
+            after = page.locator(sel).bounding_box()
+            assert before == after, (before, after)
+            assert page.locator(".msg:not(.mine):has-text('Sent you the draft just now.') .msg-actions").is_visible()
+            print("  ok  hovering a message doesn't resize it")
+
             # right-click menu: reactions + Reply / Forward / Copy; Delete only on my own messages
             page.click(".bubble:has-text('Sent you the draft just now.') .body", button="right")
             page.wait_for_selector(".menu.ctx .ctx-reacts button:has-text('🤔')")

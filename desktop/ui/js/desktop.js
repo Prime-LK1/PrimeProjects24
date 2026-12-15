@@ -52,12 +52,11 @@ export function setUnread(count) {
   else document.title = count ? `(${count}) PrimeProjects24` : "PrimeProjects24";
 }
 
+/** Start with the computer. On by default; the app re-registers itself on every launch. */
 export async function autostart(enable) {
   if (!isDesktop) return false;
-  const a = T.autostart;
-  if (enable === undefined) return a.isEnabled();
-  await (enable ? a.enable() : a.disable());
-  return enable;
+  if (enable === undefined) return invoke("get_autostart");
+  return invoke("set_autostart", { enabled: !!enable });
 }
 
 /** Saves an attachment to the Downloads folder (desktop) or opens it (browser). */
