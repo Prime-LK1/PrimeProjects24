@@ -417,6 +417,59 @@ def run_ui(page, shots, ctx_data):
             page.screenshot(path=f"{shots}/04-chat.png")
             print("  ok  live message, send text, upload and show image")
 
+            # drag & drop: dropping files from the computer onto the chat attaches them
+            page.evaluate("""() => {
+                const dt = new DataTransfer();
+                const big = new Uint8Array(6 * 1024 * 1024).map((_, i) => i % 251);
+                dt.items.add(new File([big], 'site-survey.bin', { type: 'application/octet-stream' }));
+                dt.items.add(new File(['hello from a drop'], 'notes.txt', { type: 'text/plain' }));
+                window.__dt = dt;
+                document.querySelector('.chat').dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true }));
+            }""")
+            page.wait_for_selector(".chat.dragging .drop-zone:has-text('Drop files to attach')")
+            page.screenshot(path=f"{shots}/05i-drop-zone.png")
+            page.evaluate("() => document.querySelector('.messages').dispatchEvent(new DragEvent('drop', { dataTransfer: window.__dt, bubbles: true, cancelable: true }))")
+            assert page.locator(".chat.dragging").count() == 0
+            page.wait_for_selector(".pending-file.done:has-text('site-survey.bin')")
+            page.wait_for_selector(".pending-file.done:has-text('notes.txt')")
+            page.click(".composer button[title=Send]")
+            page.wait_for_selector(".msg.mine .file[data-att]:has-text('site-survey.bin')")
+            # a file dropped outside a chat is ignored (the app is not replaced by the file)
+            prevented = page.evaluate("""() => {
+                const dt = new DataTransfer(); dt.items.add(new File(['x'], 'stray.txt'));
+                const ev = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true });
+                document.querySelector('.sidebar, nav, aside').dispatchEvent(ev); return ev.defaultPrevented; }""")
+            assert prevented
+            print("  ok  drag & drop files onto a chat attaches them; drops elsewhere are ignored")
+
+            # download progress: slow the network so the bar is visible, cancel once, then finish
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("Network.enable")
+            cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0,
+                     "downloadThroughput": 1024 * 1024, "uploadThroughput": -1})
+            card = ".msg.mine .file[data-att]:has-text('site-survey.bin')"
+            page.click(f"{card} button[title=Download]")
+            page.wait_for_selector(".toast.download:has-text('site-survey.bin') .dl-text:has-text('%')")
+            page.wait_for_selector(f"{card} .dl .progress")
+            page.wait_for_function("""() => { const b = document.querySelector('.toast.download .progress > div');
+                return b && parseFloat(b.style.width) > 0; }""")
+            page.screenshot(path=f"{shots}/05j-download-progress.png")
+            page.click(f"{card} button[title=Download]")              # second click: no duplicate download
+            page.wait_for_selector(".toast:has-text('is already downloading')")
+            assert page.locator(".toast.download").count() == 1
+            page.click(".toast.download button:has-text('Cancel')")
+            page.wait_for_selector(".toast:has-text('cancelled')")
+            page.wait_for_selector(f"{card} .dl", state="detached")
+            cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1})
+            with page.expect_download() as dl:
+                page.click(f"{card} button[title=Download]")
+            got = dl.value
+            assert got.suggested_filename == "site-survey.bin", got.suggested_filename
+            assert os.path.getsize(got.path()) == 6 * 1024 * 1024
+            page.wait_for_selector(".toast:has-text('Downloaded site-survey.bin')")
+            assert page.locator(".toast.download").count() == 0
+            print("  ok  download progress bar (toast + file card), cancel, no duplicates, complete file")
+
             # read receipts: Kasun reads → my ticks turn blue live; Message info lists him
             assert page.locator(".msg.mine .ticks.all").count() == 0, "not seen yet"
             call("POST", f"/conversations/{ctx_data['kasun_dm']}/read", ctx_data["kas_token"])
@@ -496,9 +549,10 @@ def run_ui(page, shots, ctx_data):
             page.wait_for_selector(".report td:has-text('Inspector was only available today')")
             page.wait_for_selector(".report td:has-text('Kasun Silva')")
             page.screenshot(path=f"{shots}/09a-reports.png", full_page=True)
-            with page.context.expect_event("request", lambda r: "format=xlsx" in r.url) as req:
+            with page.expect_download() as xl:
                 page.click("button:has-text('Excel')")
-            assert "token=" in req.value.url
+            assert xl.value.suggested_filename.endswith(".xlsx"), xl.value.suggested_filename
+            assert open(xl.value.path(), "rb").read(2) == b"PK"          # a real Excel (zip) file
             for extra in page.context.pages[1:]:
                 extra.close()
             page.emulate_media(media="print")

@@ -6,7 +6,7 @@ import { h, clear, icon, avatar, avatarLink, userLink, contextMenu, fmtLastSeen,
 import { attachMentions, plainMentions } from "./mentions.js";
 import { forwardDialog } from "./forward.js";
 import { sendLive } from "../live.js";
-import { download, windowFocused } from "../desktop.js";
+import { download, windowFocused, paintDownload, isDownloading } from "../desktop.js";
 import { state, isMe, can, loadConvs, activeUsers, updateBadges } from "../app.js";
 import { userPicker } from "./picker.js";
 
@@ -96,8 +96,23 @@ export function chatPanel(convId, opts = {}) {
   });
   sendBtn.onclick = send;
   fileInput.onchange = () => { addFiles([...fileInput.files]); fileInput.value = ""; };
-  el.addEventListener("dragover", (e) => { e.preventDefault(); });
-  el.addEventListener("drop", (e) => { e.preventDefault(); addFiles([...e.dataTransfer.files]); });
+  // drag files from Explorer / Finder / the desktop onto the chat to attach them
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+  let dragDepth = 0;
+  el.append(h("div.drop-zone", icon("upload", 34), h("div", "Drop files to attach"), h("div.small", "They upload now; press Send when you're ready")));
+  el.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; el.classList.add("dragging"); });
+  el.addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+  el.addEventListener("dragleave", () => { if (dragDepth && --dragDepth === 0) el.classList.remove("dragging"); });
+  el.addEventListener("drop", (e) => {
+    dragDepth = 0;
+    el.classList.remove("dragging");
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const files = [...e.dataTransfer.files].filter((f) => f.size > 0 || f.type);   // folders come through as empty, typeless entries
+    if (files.length < e.dataTransfer.files.length) toast("Folders can't be attached — drop the files inside instead", "error");
+    if (files.length) { addFiles(files); text.focus(); }
+  });
   text.addEventListener("paste", (e) => {
     const files = [...(e.clipboardData?.files || [])];
     if (files.length) { e.preventDefault(); addFiles(files); }
@@ -165,12 +180,14 @@ export function chatPanel(convId, opts = {}) {
       ? h("div.warn", "Expired — deleted from server")
       : a.expires_at ? h("div.warn", `Auto-deletes ${fmtRelative(a.expires_at)}`) : null;
     if (isImage) {
-      return h("div", h("img.thumb", { src: fileUrl(a.id), alt: a.file_name, loading: "lazy", title: "Click to download", onclick: () => download(a) }), expiry);
+      return h("div.img-file", { "data-att": a.id }, h("img.thumb", { src: fileUrl(a.id), alt: a.file_name, loading: "lazy", title: "Click to download", onclick: () => download(a) }), expiry);
     }
-    return h("div.file", { class: a.expired ? "expired" : "" },
+    const card = h("div.file", { class: a.expired ? "expired" : "", "data-att": a.id },
       h("div.ico", ext),
       h("div.grow", h("div.ellipsis", { title: a.file_name }, a.file_name), h("div.small", { style: { opacity: .75 } }, fmtSize(a.size_bytes)), expiry),
       a.expired ? null : h("button.btn.ghost.sm.icon", { title: "Download", style: mine ? { color: "#fff" } : null, onclick: () => download(a) }, icon("download", 16)));
+    if (isDownloading(a.id)) queueMicrotask(() => paintDownload(a.id));   // keep the bar after a re-render
+    return card;
   }
 
   // ---------- reactions ----------

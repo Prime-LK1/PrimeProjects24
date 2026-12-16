@@ -217,6 +217,11 @@ export function showProfile(uid, fallbackName = "") {
       u.last_login_at ? row("Last seen", new Date(u.last_login_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })) : null)),
     buttons, { width: 380 });
 }
+// A file dropped anywhere outside a chat must not replace the app with that file.
+for (const ev of ["dragover", "drop"]) {
+  window.addEventListener(ev, (e) => { if ([...(e.dataTransfer?.types || [])].includes("Files")) e.preventDefault(); });
+}
+
 // @mentions and any name/picture marked .profile-link open the profile card.
 document.addEventListener("click", (e) => {
   const m = e.target.closest?.("a.mention, .profile-link");

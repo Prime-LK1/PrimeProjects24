@@ -59,46 +59,116 @@ export async function autostart(enable) {
   return invoke("set_autostart", { enabled: !!enable });
 }
 
-/** Saves an attachment to the Downloads folder (desktop) or opens it (browser). */
-export async function download(att) {
-  if (att.expired) return toast(`"${att.file_name}" has expired and was deleted from the server`, "error");
-  const url = `${session.server}/api/files/${att.id}?download=1`;
-  if (!isDesktop) {
-    window.open(`${url}&token=${encodeURIComponent(await freshToken())}`, "_blank");
-    return;
-  }
-  toast(`Downloading ${att.file_name} (${fmtSize(att.size_bytes)})…`);
+// ---------- downloads with progress ----------
+// Each running download shows a toast with a progress bar and Cancel, and any file card
+// on screen for the same attachment (.file[data-att="…"]) shows a bar too.
+
+const running = new Map();   // key → {received, total, cancel()}
+let seq = 0;
+
+const pct = (d) => (d.total > 0 ? Math.min(100, Math.floor((d.received / d.total) * 100)) : null);
+const progressText = (d) => d.total > 0
+  ? `${fmtSize(d.received)} of ${fmtSize(d.total)} · ${pct(d)}%`
+  : `${fmtSize(d.received)} downloaded`;
+
+/** Draws (or removes) the progress bar on every file card for this attachment. Safe to call any time. */
+export function paintDownload(key) {
+  const d = running.get(key);
+  document.querySelectorAll(`[data-att="${CSS.escape(key)}"]`).forEach((card) => {
+    let box = card.querySelector(":scope > .grow > .dl");
+    if (!d) { box?.remove(); card.classList.remove("downloading"); return; }
+    card.classList.add("downloading");
+    if (!box) {
+      box = h("div.dl", h("div.progress", h("div")), h("div.dl-text"));
+      (card.querySelector(":scope > .grow") || card).append(box);
+    }
+    const p = pct(d);
+    box.querySelector(".progress").classList.toggle("indeterminate", p === null);
+    box.querySelector(".progress > div").style.width = (p ?? 30) + "%";
+    box.querySelector(".dl-text").textContent = progressText(d);
+  });
+}
+export const isDownloading = (key) => running.has(key);
+
+/** Runs one download: progress toast + bars, Cancel, then Open / Show in folder. */
+async function runDownload({ key, url, fileName, size = 0 }) {
+  if (running.has(key)) return toast(`"${fileName}" is already downloading`);
+  const d = { received: 0, total: size, cancelled: false, cancel: () => {} };
+  running.set(key, d);
+  const bar = h("div");
+  const line = h("div.small.dl-text", "Starting…");
+  const cancelBtn = h("button.btn.sm", { onclick: () => { d.cancelled = true; d.cancel(); } }, "Cancel");
+  const t = h("div.toast.download", { "data-dl": key },
+    h("div.ellipsis", { title: fileName }, "Downloading ", h("b", fileName)),
+    h("div.progress", bar), h("div.row", line, h("span.grow"), cancelBtn));
+  document.getElementById("toasts").append(t);
+  const update = (received, total) => {
+    d.received = received;
+    if (total) d.total = total;
+    const p = pct(d);
+    t.querySelector(".progress").classList.toggle("indeterminate", p === null);
+    bar.style.width = (p ?? 30) + "%";
+    line.textContent = progressText(d);
+    paintDownload(key);
+  };
+  paintDownload(key);
   try {
-    const path = await invoke("download_file", { url, token: await freshToken(), fileName: att.file_name });
-    const t = h("div.toast", h("div", `Saved to Downloads: ${att.file_name}`),
-      h("div.row", { style: { marginTop: "6px" } },
-        h("button.btn.sm", { onclick: () => { invoke("open_file", { path }); t.remove(); } }, "Open"),
-        h("button.btn.sm", { onclick: () => { invoke("show_in_folder", { path }); t.remove(); } }, "Show in folder")));
-    document.getElementById("toasts").append(t);
-    setTimeout(() => t.remove(), 9000);
+    let savedPath = null;
+    if (isDesktop) {
+      const id = `dl-${Date.now()}-${++seq}`;
+      d.cancel = () => invoke("cancel_download", { id }).catch(() => {});
+      const ch = new T.core.Channel();
+      ch.onmessage = (p) => update(p.received, p.total);
+      savedPath = await invoke("download_file", { url, token: await freshToken(), fileName, id, onProgress: ch });
+    } else {
+      // browser (testing): stream with fetch so we can count bytes, then hand the file to the browser
+      const ctl = new AbortController();
+      d.cancel = () => ctl.abort();
+      const r = await fetch(url, { headers: { Authorization: `Bearer ${await freshToken()}` }, signal: ctl.signal });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).message || `Download failed (${r.status})`);
+      const total = Number(r.headers.get("content-length")) || d.total;
+      const reader = r.body.getReader();
+      const parts = [];
+      let got = 0, last = 0;
+      update(0, total);
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        got += value.length;
+        if (performance.now() - last > 100) { last = performance.now(); update(got, total); }
+      }
+      update(got, total || got);
+      const a = h("a", { href: URL.createObjectURL(new Blob(parts)), download: fileName });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    }
+    t.remove();
+    const done = h("div.toast", { "data-dl-done": key }, h("div", savedPath ? `Saved to Downloads: ${fileName}` : `Downloaded ${fileName}`),
+      savedPath ? h("div.row", { style: { marginTop: "6px" } },
+        h("button.btn.sm", { onclick: () => { invoke("open_file", { path: savedPath }); done.remove(); } }, "Open"),
+        h("button.btn.sm", { onclick: () => { invoke("show_in_folder", { path: savedPath }); done.remove(); } }, "Show in folder")) : null);
+    document.getElementById("toasts").append(done);
+    setTimeout(() => done.remove(), 9000);
   } catch (e) {
-    toastError(e);
+    t.remove();
+    if (d.cancelled || e?.name === "AbortError" || e === "cancelled") toast(`Download of "${fileName}" cancelled`);
+    else toastError(e);
+  } finally {
+    running.delete(key);
+    paintDownload(key);
   }
 }
 
-/** Saves any server download (e.g. a report export) to Downloads (desktop) or opens it (browser). */
-export async function downloadUrl(path, fileName) {
-  const url = `${session.server}/api${path}`;
-  if (!isDesktop) {
-    window.open(`${url}${url.includes("?") ? "&" : "?"}token=${encodeURIComponent(await freshToken())}`, "_blank");
-    return;
-  }
-  try {
-    const saved = await invoke("download_file", { url, token: await freshToken(), fileName });
-    const t = h("div.toast", h("div", `Saved to Downloads: ${fileName}`),
-      h("div.row", { style: { marginTop: "6px" } },
-        h("button.btn.sm", { onclick: () => { invoke("open_file", { path: saved }); t.remove(); } }, "Open"),
-        h("button.btn.sm", { onclick: () => { invoke("show_in_folder", { path: saved }); t.remove(); } }, "Show in folder")));
-    document.getElementById("toasts").append(t);
-    setTimeout(() => t.remove(), 9000);
-  } catch (e) {
-    toastError(e);
-  }
+/** Saves an attachment to the Downloads folder (desktop) or the browser's downloads. */
+export function download(att) {
+  if (att.expired) return toast(`"${att.file_name}" has expired and was deleted from the server`, "error");
+  return runDownload({ key: att.id, url: `${session.server}/api/files/${att.id}?download=1`, fileName: att.file_name, size: att.size_bytes });
+}
+
+/** Saves any server download (e.g. a report export) the same way. */
+export function downloadUrl(path, fileName) {
+  return runDownload({ key: "url:" + path, url: `${session.server}/api${path}`, fileName });
 }
 
 /** Opens a web page in the user's normal browser. */

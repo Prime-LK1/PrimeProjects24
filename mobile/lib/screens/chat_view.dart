@@ -922,7 +922,17 @@ class _ChatViewState extends State<ChatView> {
                 Padding(
                   padding: const EdgeInsets.only(top: 6),
                   child: a.isImage
-                      ? GestureDetector(onTap: () => openAttachment(context, a), child: AuthImage(a))
+                      ? GestureDetector(
+                          onTap: () => openAttachment(context, a),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              AuthImage(a),
+                              DownloadBar(a.id, onBrand: mine),
+                            ],
+                          ),
+                        )
                       : FileTile(a, onBrand: mine),
                 ),
             Align(

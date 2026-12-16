@@ -1,6 +1,7 @@
 // Picking, uploading, previewing, downloading and opening files.
 import 'dart:io';
 
+import 'package:dio/dio.dart' show CancelToken, DioException;
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
@@ -67,11 +68,59 @@ Future<List<LocalFile>> chooseFiles(BuildContext context) async {
   return [LocalFile(x.name, len, () => x.openRead())];
 }
 
+/// A download in progress (shown as a bar on the file and image cards).
+class DownloadState {
+  final int received, total;
+  final CancelToken cancel;
+  const DownloadState(this.received, this.total, this.cancel);
+  double? get fraction => total > 0 ? (received / total).clamp(0.0, 1.0) : null;
+  String get label =>
+      total > 0 ? '${fmtSize(received)} of ${fmtSize(total)} · ${(fraction! * 100).floor()}%' : '${fmtSize(received)} downloaded';
+}
+
+/// Running downloads by attachment id. File cards listen to this to draw their progress bar.
+final activeDownloads = ValueNotifier<Map<String, DownloadState>>({});
+
+void _setDownload(String id, DownloadState? s) {
+  final m = Map.of(activeDownloads.value);
+  s == null ? m.remove(id) : m[id] = s;
+  activeDownloads.value = m;
+}
+
 /// Downloads (if needed) and opens a file with the phone's default app.
 Future<void> openAttachment(BuildContext context, Attachment a, {bool share = false}) async {
   if (a.expired) return toast(context, '"${a.fileName}" has expired and was deleted from the server', error: true);
-  toast(context, 'Downloading ${a.fileName} (${fmtSize(a.sizeBytes)})…');
-  final path = await guard(context, () => api.download(a));
+  if (activeDownloads.value.containsKey(a.id)) return toast(context, '"${a.fileName}" is already downloading');
+  final cancel = CancelToken();
+  var cancelled = false;
+  var last = DateTime.fromMillisecondsSinceEpoch(0);
+  _setDownload(a.id, DownloadState(0, a.sizeBytes, cancel));
+  final String? path;
+  try {
+    path = await guard<String?>(context, () async {
+      try {
+        return await api.download(
+          a,
+          cancelToken: cancel,
+          onBytes: (got, total) {
+            final now = DateTime.now();
+            if (now.difference(last).inMilliseconds < 100 && got < total) return; // ~10 updates a second
+            last = now;
+            _setDownload(a.id, DownloadState(got, total > 0 ? total : a.sizeBytes, cancel));
+          },
+        );
+      } on DioException catch (e) {
+        if (CancelToken.isCancel(e)) {
+          cancelled = true;
+          return null;
+        }
+        rethrow;
+      }
+    });
+  } finally {
+    _setDownload(a.id, null);
+  }
+  if (cancelled && context.mounted) toast(context, 'Download of "${a.fileName}" cancelled');
   if (path == null || !context.mounted) return;
   if (share) {
     await SharePlus.instance.share(ShareParams(files: [XFile(path)]));
@@ -157,6 +206,7 @@ class FileTile extends StatelessWidget {
                       style: TextStyle(color: fg),
                     ),
                     Text(sub, style: TextStyle(fontSize: 12, color: onBrand ? Colors.white70 : muted(context))),
+                    DownloadBar(a.id, onBrand: onBrand),
                     if (a.expired)
                       const Text('Expired — deleted from server', style: TextStyle(fontSize: 11.5, color: Color(0xFFB8803A)))
                     else if (a.expiresAt != null)
@@ -165,14 +215,25 @@ class FileTile extends StatelessWidget {
                 ),
               ),
               if (!a.expired)
-                PopupMenuButton<String>(
-                  icon: Icon(Icons.more_vert, size: 20, color: fg),
-                  onSelected: (v) => v == 'remove' ? onRemove?.call() : openAttachment(context, a, share: v == 'share'),
-                  itemBuilder: (_) => [
-                    const PopupMenuItem(value: 'open', child: Text('Open')),
-                    const PopupMenuItem(value: 'share', child: Text('Share / save…')),
-                    if (onRemove != null) const PopupMenuItem(value: 'remove', child: Text('Remove')),
-                  ],
+                ValueListenableBuilder(
+                  valueListenable: activeDownloads,
+                  builder: (context, running, menu) => running[a.id] == null
+                      ? menu!
+                      : IconButton(
+                          key: Key('cancel-download-${a.id}'),
+                          tooltip: 'Cancel download',
+                          icon: Icon(Icons.close, size: 20, color: fg),
+                          onPressed: () => running[a.id]!.cancel.cancel(),
+                        ),
+                  child: PopupMenuButton<String>(
+                    icon: Icon(Icons.more_vert, size: 20, color: fg),
+                    onSelected: (v) => v == 'remove' ? onRemove?.call() : openAttachment(context, a, share: v == 'share'),
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(value: 'open', child: Text('Open')),
+                      const PopupMenuItem(value: 'share', child: Text('Share / save…')),
+                      if (onRemove != null) const PopupMenuItem(value: 'remove', child: Text('Remove')),
+                    ],
+                  ),
                 ),
             ],
           ),
@@ -180,6 +241,43 @@ class FileTile extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Progress bar + "1.2 MB of 6 MB · 20%" while this attachment downloads; nothing otherwise.
+class DownloadBar extends StatelessWidget {
+  final String id;
+  final bool onBrand;
+  const DownloadBar(this.id, {super.key, this.onBrand = false});
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: activeDownloads,
+    builder: (context, running, _) {
+      final d = running[id];
+      if (d == null) return const SizedBox.shrink();
+      return Padding(
+        key: Key('download-$id'),
+        padding: const EdgeInsets.only(top: 5),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 170,
+              child: LinearProgressIndicator(
+                value: d.fraction,
+                minHeight: 4,
+                borderRadius: BorderRadius.circular(2),
+                color: onBrand ? Colors.white : null,
+                backgroundColor: onBrand ? Colors.white24 : null,
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(d.label, style: TextStyle(fontSize: 11, color: onBrand ? Colors.white70 : muted(context))),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 /// One upload in progress (shown in the chat composer / task files).

@@ -443,3 +443,22 @@ span.profile-link:not(.person):not(.avatar):hover { text-decoration: underline; 
 .menu.ctx .ctx-reacts button { width: 42px; height: 42px; padding: 0; justify-content: center; border-radius: 50%; font-size: 23px; line-height: 1; transition: transform .1s; }
 .menu.ctx .ctx-reacts button:hover { transform: scale(1.18); background: var(--surface-3); }
 .menu.ctx .ctx-reacts button.on { background: var(--surface-3); box-shadow: inset 0 0 0 2px var(--brand); }
+
+/* ---------- download progress ---------- */
+.toast.download { min-width: 300px; max-width: 380px; display: flex; flex-direction: column; gap: 6px; }
+.toast.download .progress { height: 6px; background: rgba(127,127,127,.25); }
+.toast .dl-text { opacity: .85; font-variant-numeric: tabular-nums; }
+.file .dl, .img-file .dl { margin-top: 5px; display: flex; flex-direction: column; gap: 3px; }
+.file .dl .dl-text, .img-file .dl .dl-text { font-size: 11px; opacity: .8; font-variant-numeric: tabular-nums; }
+.msg.mine .file .progress { background: rgba(255,255,255,.25); }
+.msg.mine .file .progress > div { background: #fff; }
+.progress.indeterminate > div { animation: dl-slide 1.1s ease-in-out infinite; }
+@keyframes dl-slide { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
+
+/* ---------- drag & drop files into a chat ---------- */
+.chat { position: relative; }
+.drop-zone { position: absolute; inset: 8px; z-index: 30; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 8px;
+  border: 2px dashed var(--brand); border-radius: 12px; background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--brand); font-weight: 600; font-size: 16px; pointer-events: none; }
+.drop-zone .small { color: var(--text-muted); font-weight: 400; }
+.chat.dragging .drop-zone { display: flex; }

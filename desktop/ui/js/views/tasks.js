@@ -173,7 +173,7 @@ function fillDetail(head, info) {
 
 function taskFile(a) {
   const canRemove = !a.expired && (detail.can_edit || isMe(a.uploader.id));
-  return h("div.file", { class: a.expired ? "expired" : "", style: { maxWidth: "100%" } },
+  return h("div.file", { class: a.expired ? "expired" : "", style: { maxWidth: "100%" }, "data-att": a.id },
     h("div.ico", (a.file_name.split(".").pop() || "file").slice(0, 4)),
     h("div.grow", h("div.ellipsis", { title: a.file_name }, a.file_name),
       h("div.small.muted", `${fmtSize(a.size_bytes)} · `, userLink(a.uploader)),

@@ -224,13 +224,18 @@ class Api {
   }
 
   /// Downloads a file into the app's Downloads folder; returns the saved path.
-  Future<String> download(Attachment a, {void Function(double)? onProgress}) async {
+  Future<String> download(Attachment a, {void Function(int received, int total)? onBytes, CancelToken? cancelToken}) async {
     if (a.expired) throw ApiException(410, '"${a.fileName}" has expired and was deleted from the server');
-    return downloadPath('/files/${a.id}?download=1', a.fileName, onProgress: onProgress);
+    return downloadPath('/files/${a.id}?download=1', a.fileName, onBytes: onBytes, cancelToken: cancelToken);
   }
 
   /// Downloads any server file (e.g. a report export) into the app's Downloads folder.
-  Future<String> downloadPath(String apiPath, String fileName, {void Function(double)? onProgress}) async {
+  Future<String> downloadPath(
+    String apiPath,
+    String fileName, {
+    void Function(int received, int total)? onBytes,
+    CancelToken? cancelToken,
+  }) async {
     await freshToken();
     final base = Platform.isAndroid
         ? (await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory())
@@ -249,7 +254,9 @@ class Api {
       '$server/api$apiPath',
       path,
       options: Options(headers: authHeader),
-      onReceiveProgress: (got, total) => onProgress?.call(total > 0 ? got / total : 0),
+      cancelToken: cancelToken,
+      deleteOnError: true,
+      onReceiveProgress: (got, total) => onBytes?.call(got, total),
     );
     if (r.statusCode != 200) {
       try {

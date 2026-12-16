@@ -3,8 +3,12 @@
 //! The screens themselves are in `../ui` (plain HTML/CSS/JS, no build step).
 
 use futures_util::StreamExt;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use tauri::{
+    ipc::Channel,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Manager, UserAttentionType, WindowEvent,
@@ -102,10 +106,30 @@ fn safe_name(name: &str) -> String {
     if cleaned.is_empty() { "download".into() } else { cleaned }
 }
 
+/// Downloads the user asked to cancel (by download id).
+#[derive(Default)]
+struct CancelledDownloads(Mutex<HashSet<String>>);
+
+/// Progress message sent to the UI while a download runs.
+#[derive(Clone, serde::Serialize)]
+struct DownloadProgress {
+    received: u64,
+    /// 0 when the server didn't say how big the file is
+    total: u64,
+}
+
 /// Downloads a file from the server into the user's Downloads folder and
 /// returns the saved path. Streams to disk, so 100 MB files are fine.
+/// Progress goes to `on_progress` about ten times a second; `cancel_download(id)` stops it.
 #[tauri::command]
-async fn download_file(app: AppHandle, url: String, token: String, file_name: String) -> Result<String, String> {
+async fn download_file(
+    app: AppHandle,
+    url: String,
+    token: String,
+    file_name: String,
+    id: String,
+    on_progress: Channel<DownloadProgress>,
+) -> Result<String, String> {
     let dir = app.path().download_dir().map_err(|e| format!("No Downloads folder: {e}"))?;
     tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
     let resp = reqwest::Client::new()
@@ -119,18 +143,44 @@ async fn download_file(app: AppHandle, url: String, token: String, file_name: St
         let body: serde_json::Value = resp.json().await.unwrap_or_default();
         return Err(body["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("Download failed ({status})")));
     }
+    let total = resp.content_length().unwrap_or(0);
     let path = unique_path(&dir, &safe_name(&file_name));
     let partial = path.with_extension("part-download");
     let mut file = tokio::fs::File::create(&partial).await.map_err(|e| e.to_string())?;
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
-        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+    let mut received: u64 = 0;
+    let mut last_sent = Instant::now() - Duration::from_secs(1);
+    let _ = on_progress.send(DownloadProgress { received, total });
+    let result: Result<(), String> = async {
+        while let Some(chunk) = stream.next().await {
+            if app.state::<CancelledDownloads>().0.lock().unwrap().remove(&id) {
+                return Err("cancelled".into());
+            }
+            let chunk = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            received += chunk.len() as u64;
+            if last_sent.elapsed() >= Duration::from_millis(100) {
+                last_sent = Instant::now();
+                let _ = on_progress.send(DownloadProgress { received, total });
+            }
+        }
+        file.flush().await.map_err(|e| e.to_string())
     }
-    file.flush().await.map_err(|e| e.to_string())?;
+    .await;
     drop(file);
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(e);
+    }
+    let _ = on_progress.send(DownloadProgress { received, total: total.max(received) });
     tokio::fs::rename(&partial, &path).await.map_err(|e| e.to_string())?;
     Ok(path.to_string_lossy().into_owned())
+}
+
+/// Stops a running download (its partly written file is deleted).
+#[tauri::command]
+fn cancel_download(app: AppHandle, id: String) {
+    app.state::<CancelledDownloads>().0.lock().unwrap().insert(id);
 }
 
 /// Opens a downloaded file with the default program.
@@ -176,6 +226,7 @@ pub fn run() {
     let started_hidden = std::env::args().any(|a| a == "--minimized");
 
     tauri::Builder::default()
+        .manage(CancelledDownloads::default())
         // Launching the app again just brings the running window forward.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
@@ -183,6 +234,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             download_file,
+            cancel_download,
             open_file,
             show_in_folder,
             set_unread,
