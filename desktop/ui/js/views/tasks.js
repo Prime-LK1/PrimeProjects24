@@ -1,7 +1,7 @@
 // Tasks page: filtered list + task detail (info, people, files, history, task chat).
 
 import { attachMentions } from "./mentions.js";
-import { get, post, patch, put, del, upload, bus } from "../api.js";
+import { session, get, post, patch, put, del, upload, bus } from "../api.js";
 import {
   h, clear, icon, avatar, avatarLink, person, userLink, fmtDateTime, fmtRelative, fmtSize, toLocalInput, statusBadge, prioTag,
   STATUS_LABEL, PRIORITY_LABEL, modal, confirmBox, popupMenu, toast, toastError, debounce, richText,
@@ -9,6 +9,8 @@ import {
 import { state, can, go, isMe, activeUsers } from "../app.js";
 import { chatPanel } from "./chatpanel.js";
 import { userPicker } from "./picker.js";
+import { checklistEditor, checklistView } from "./checklist.js";
+import { uploadTray, fileDrop } from "./uploads.js";
 import { download } from "../desktop.js";
 
 let listEl, detailEl, searchEl, tabsEl, chipsEl;
@@ -82,11 +84,18 @@ function deadlineText(t) {
   return h("span.small", { class: late ? "late" : "muted", title: fmtDateTime(t.deadline) }, (late ? "Was due " : "Due ") + fmtRelative(t.deadline));
 }
 
+/** "☑ 2/5" for tasks with a checklist. */
+function checkCount(t) {
+  if (!t.checklist_total) return null;
+  return h("span.small.check-count", { class: t.checklist_done === t.checklist_total ? "full" : "muted", title: `Checklist: ${t.checklist_done} of ${t.checklist_total} done` },
+    icon("check", 13), `${t.checklist_done}/${t.checklist_total}`);
+}
+
 function renderList() {
   if (!listEl) return;
   clear(listEl, tasks.length ? tasks.map((t) => h("a.list-item", { href: "#/tasks/" + t.id, class: t.id === openId ? "active" : "" },
     h("div.row", h("span.title.grow.ellipsis", t.title), statusBadge(t.status)),
-    h("div.row", { style: { marginTop: "6px" } }, prioTag(t.priority), deadlineText(t), h("span.grow"),
+    h("div.row", { style: { marginTop: "6px" } }, prioTag(t.priority), deadlineText(t), checkCount(t), h("span.grow"),
       h("div.avatars", t.assignees.slice(0, 4).map((u) => avatarLink(u, "sm"))))))
     : h("div.empty", h("div.big", "✓"), statusFilter || searchEl.value ? "No tasks match these filters." : "No tasks here yet."));
 }
@@ -115,8 +124,7 @@ async function refreshDetail() {
   if (!openId || !detail) return;
   try {
     detail = await get("/tasks/" + openId);
-    const head = detailEl.querySelector(".task-head"), info = detailEl.querySelector(".task-info");
-    if (head && info) fillDetail(head, info);
+    redraw();
   } catch (e) {
     if (e.status === 404) { toast("This task is no longer available"); go("tasks"); }
   }
@@ -156,6 +164,7 @@ function fillDetail(head, info) {
       t.completed_by ? [h("span.k", "Completed by"), h("span", person(t.completed_by), h("span.small.muted", "  " + fmtDateTime(t.completed_at)))] : null),
     t.overdue_reason ? h("div.reason-box", h("div.section-title", { style: { margin: 0 } }, "Reason for overdue completion"), h("div.pre", t.overdue_reason)) : null,
     t.description ? h("div", h("div.section-title", "Description"), h("div.pre", richText(t.description))) : null,
+    t.checklist.length ? h("div", h("div.section-title", `Checklist (${t.checklist_done}/${t.checklist_total})`), checklistView(t.checklist, tick)) : null,
     h("div", h("div.row", h("div.section-title.grow", "Assignees"), t.can_edit ? h("button.link.small", { onclick: () => editPeople(true) }, "Change") : null),
       h("div.people", t.assignees.map(person))),
     h("div", h("div.row", h("div.section-title.grow", "Viewers"), t.can_edit ? h("button.link.small", { onclick: () => editPeople(false) }, "Change") : null),
@@ -169,6 +178,27 @@ function fillDetail(head, info) {
         h("div", c.from_status ? `${STATUS_LABEL[c.from_status]} → ` : "Created as ", h("b", STATUS_LABEL[c.to_status])),
         h("div.small.muted", c.changed_by ? userLink(c.changed_by) : "System (deadline passed)", " · " + fmtDateTime(c.created_at)),
         c.reason ? h("div.small.pre", "“" + c.reason + "”") : null))))));
+}
+
+/** Ticks / unticks a checklist item: shown at once, then saved. */
+async function tick(item, done) {
+  const id = detail.id;
+  item.done = done;
+  item.done_by = done ? { id: session.user.id, full_name: session.user.full_name } : null;
+  item.done_at = done ? Date.now() : null;
+  detail.checklist_done = detail.checklist.filter((i) => i.done).length;
+  redraw();
+  try {
+    await post(`/tasks/${id}/checklist/${item.id}`, { done });
+    reloadListSoon();
+  } catch (e) {
+    toastError(e);
+  }
+  reloadDetailSoon();   // the server's version, once the clicking stops
+}
+function redraw() {
+  const head = detailEl.querySelector(".task-head"), info = detailEl.querySelector(".task-info");
+  if (head && info) fillDetail(head, info);
 }
 
 function taskFile(a) {
@@ -252,7 +282,9 @@ function taskForm(t, pool) {
   const prio = h("select.select", Object.entries(PRIORITY_LABEL).map(([k, v]) => h("option", { value: k, selected: (t?.priority || "normal") === k }, v)));
   const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); tomorrow.setHours(17, 0, 0, 0);
   const deadline = h("input.input", { type: "datetime-local", value: toLocalInput(t?.deadline || tomorrow.getTime()) });
-  return { title, desc: descWrap, prio, deadline, value: () => ({ title: title.value, description: mentions.encode(), priority: prio.value, deadline: new Date(deadline.value).getTime() }) };
+  const checklist = checklistEditor(t?.checklist || []);
+  const checkField = h("div.field", h("span", "Checklist"), h("div.small.muted", "Optional — everyone on the task can tick items off"), checklist.el);
+  return { title, desc: descWrap, prio, deadline, checkField, checklist, value: () => ({ title: title.value, description: mentions.encode(), priority: prio.value, deadline: new Date(deadline.value).getTime() }) };
 }
 
 async function newTask() {
@@ -261,12 +293,19 @@ async function newTask() {
   const watchers = userPicker(users, [], { placeholder: "Optional — people who can follow the task" });
   // mentions in the description: only the people chosen as assignees / viewers
   const f = taskForm(null, () => [...assignees.value(), ...watchers.value()].map((id) => state.usersById.get(id)).filter(Boolean));
+  const tray = uploadTray();
+  const fileInput = h("input", { type: "file", multiple: true, style: { display: "none" }, onchange: () => { tray.add([...fileInput.files]); fileInput.value = ""; } });
   const body = h("div.col", { style: { gap: "14px" } },
     h("label.field", "Title", f.title),
     h("label.field", "Description", f.desc),
     h("div.row", { style: { gap: "12px" } }, h("label.field.grow", "Deadline", f.deadline), h("label.field", { style: { width: "160px" } }, "Priority", f.prio)),
     h("label.field", "Assign to (one or more)", assignees.el),
-    h("label.field", "Viewers", watchers.el));
+    h("label.field", "Viewers", watchers.el),
+    f.checkField,
+    h("div.field.task-form-files", h("span", "Files"), tray.el,
+      h("div.row", h("button.btn.sm", { type: "button", onclick: () => fileInput.click() }, icon("clip", 14), "Attach files"),
+        h("span.small.muted", "or drop them here · max 100 MB each"), fileInput)));
+  fileDrop(body, "They'll be attached to the new task", tray.add);
   const t = await modal("New task", body, [
     { label: "Cancel" },
     { label: "Create task", primary: true, onClick: () => {
@@ -274,7 +313,10 @@ async function newTask() {
       if (!v.title.trim()) throw new Error("Please enter a title");
       if (!assignees.value().length) throw new Error("Assign the task to at least one person");
       if (!(v.deadline > Date.now())) throw new Error("The deadline must be in the future");
-      return post("/tasks", { ...v, assignee_ids: assignees.value(), watcher_ids: watchers.value() });
+      if (tray.busy()) throw new Error("Please wait for the uploads to finish");
+      if (tray.failed().length) throw new Error(`"${tray.failed()[0]}" didn't upload. Remove it, or attach it again.`);
+      return post("/tasks", { ...v, checklist: f.checklist.value().map((i) => i.text), attachment_ids: tray.ids(),
+        assignee_ids: assignees.value(), watcher_ids: watchers.value() });
     } },
   ], { width: 600 });
   if (t?.id) { toast("Task created — assignees have been notified"); await loadList(); go("tasks/" + t.id); }
@@ -282,14 +324,17 @@ async function newTask() {
 
 async function editTask() {
   const f = taskForm(detail, () => [...detail.assignees, ...detail.watchers].map((u) => state.usersById.get(u.id) || u));
+  const listBefore = JSON.stringify(detail.checklist.map((i) => [i.id, i.text]));
   await modal("Edit task", h("div.col", { style: { gap: "14px" } },
     h("label.field", "Title", f.title), h("label.field", "Description", f.desc),
-    h("div.row", { style: { gap: "12px" } }, h("label.field.grow", "Deadline", f.deadline), h("label.field", { style: { width: "160px" } }, "Priority", f.prio))), [
+    h("div.row", { style: { gap: "12px" } }, h("label.field.grow", "Deadline", f.deadline), h("label.field", { style: { width: "160px" } }, "Priority", f.prio)), f.checkField), [
     { label: "Cancel" },
     { label: "Save", primary: true, onClick: async () => {
       const v = f.value();
       const changes = {};
       for (const k of ["title", "description", "priority", "deadline"]) if (v[k] !== detail[k]) changes[k] = v[k];
+      const list = f.checklist.value(), key = (l) => JSON.stringify(l.map((i) => [i.id, i.text]));
+      if (key(list) !== listBefore) changes.checklist = list;
       if (Object.keys(changes).length) detail = await patch(`/tasks/${detail.id}`, changes);
       refreshDetail();
       reloadListSoon();

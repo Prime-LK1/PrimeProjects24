@@ -8,6 +8,7 @@ import '../api.dart';
 import '../app_state.dart';
 import '../live.dart';
 import '../models.dart';
+import '../theme.dart';
 import '../util.dart';
 import '../widgets/mentions.dart' show ProfileTap;
 import 'task_detail_screen.dart';
@@ -239,6 +240,15 @@ class _TaskTile extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (t.checklistTotal > 0) ...[
+                  Icon(Icons.check_box_outlined, size: 15, color: t.checklistDone == t.checklistTotal ? Brand.completed : muted(context)),
+                  const SizedBox(width: 2),
+                  Text(
+                    '${t.checklistDone}/${t.checklistTotal}',
+                    style: TextStyle(fontSize: 12, color: t.checklistDone == t.checklistTotal ? Brand.completed : muted(context)),
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 for (final u in t.assignees.take(3))
                   Padding(
                     padding: const EdgeInsets.only(left: 2),

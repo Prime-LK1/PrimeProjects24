@@ -75,7 +75,8 @@ const progressText = (d) => d.total > 0
 export function paintDownload(key) {
   const d = running.get(key);
   document.querySelectorAll(`[data-att="${CSS.escape(key)}"]`).forEach((card) => {
-    let box = card.querySelector(":scope > .grow > .dl");
+    // file cards keep the bar inside .grow; picture messages have no .grow, so it sits directly in the card
+    let box = card.querySelector(":scope > .grow > .dl, :scope > .dl");
     if (!d) { box?.remove(); card.classList.remove("downloading"); return; }
     card.classList.add("downloading");
     if (!box) {

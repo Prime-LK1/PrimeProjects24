@@ -62,9 +62,10 @@ Roles: `super_admin`, `admin`, `manager`, `member`.
 | Method | Path | Who | Body / query |
 |---|---|---|---|
 | GET | `/tasks` | everyone | `?scope=mine\|assigned\|watching\|created\|all&status=&q=` (`all` = Admin+) |
-| POST | `/tasks` | users with `can_create_tasks` | `{title, description?, priority?, deadline, assignee_ids[], watcher_ids[]?}` |
+| POST | `/tasks` | users with `can_create_tasks` | `{title, description?, priority?, deadline, assignee_ids[], watcher_ids[]?, checklist[]?, attachment_ids[]?}` — `checklist` = lines of text, `attachment_ids` = files uploaded first with `POST /files` |
 | GET | `/tasks/{id}` | involved users, Admin+ | full detail incl. history, `can_edit`, `can_change_status` |
-| PATCH | `/tasks/{id}` | creator, Admin+ | `{title?, description?, priority?, deadline?}` |
+| PATCH | `/tasks/{id}` | creator, Admin+ | `{title?, description?, priority?, deadline?, checklist?: [{id?, text}]}` — the whole checklist in order: with `id` = keep/rename (its tick stays), without = new, left out = removed |
+| POST | `/tasks/{id}/checklist/{item_id}` | everyone on the task (assignees, viewers, creator), Admin+ | `{done: true\|false}` |
 | PUT | `/tasks/{id}/assignees` | creator, Admin+ | `{user_ids[]}` (≥ 1) |
 | PUT | `/tasks/{id}/watchers` | creator, Admin+ | `{user_ids[]}` — "visibility users" |
 | POST | `/tasks/{id}/status` | assignees, creator, Admin+ | `{status, reason?}` — `reason` required when completing an Overdue task |
@@ -72,7 +73,9 @@ Roles: `super_admin`, `admin`, `manager`, `member`.
 | POST | `/tasks/{id}/attachments` | assignees, creator, Admin+ | `{attachment_ids[]}` — files also appear in the task chat |
 | DELETE | `/tasks/{id}/attachments/{attachment_id}` | uploader, creator, Admin+ | file is deleted from the server |
 
-`GET /tasks/{id}` includes `conversation_id` (the task chat) and `attachments`.
+`GET /tasks/{id}` includes `conversation_id` (the task chat), `attachments` and
+`checklist: [{id, text, done, done_by, done_at}]`. Lists and details carry `checklist_done` / `checklist_total`.
+Ticking sends a live `task_updated` event but no notification. At most 100 items of 500 characters.
 
 Status values: `pending`, `ongoing`, `overdue` (set by the server only), `completed`.
 Priority values: `low`, `normal`, `high`, `urgent`.

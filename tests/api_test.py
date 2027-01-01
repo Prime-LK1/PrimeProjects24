@@ -488,6 +488,41 @@ def run_chat(c):
     r = call("DELETE", f"/tasks/{t['id']}/attachments/{f1['id']}", mgr)
     check([a["expired"] for a in r.json()["attachments"]] == [True, False], "creator removes a task file")
 
+    print("Checklist & files at task creation")
+    c1, c2 = upload(mgr, "scope.pdf", b"%PDF-1.4 scope").json(), upload(mgr, "site.jpg", b"\xff\xd8site").json()
+    base = {"title": "Prepare handover", "deadline": int(time.time() * 1000) + 86_400_000, "assignee_ids": [kas_id], "watcher_ids": [sam_id]}
+    r = call("POST", "/tasks", mgr, json={**base, "checklist": ["Collect drawings", "  ", " Test alarms "], "attachment_ids": [c1["id"], c2["id"]]})
+    ct = r.json()
+    check(r.status_code == 200 and [(i["text"], i["done"]) for i in ct["checklist"]] == [("Collect drawings", False), ("Test alarms", False)],
+          "task created with a checklist (blank lines skipped, order kept)")
+    check([a["file_name"] for a in ct["attachments"]] == ["scope.pdf", "site.jpg"], "task created with files")
+    m = [x for x in call("GET", f"/conversations/{ct['conversation_id']}/messages", kas).json() if x["kind"] == "file"]
+    check(len(m) == 1 and len(m[0]["attachments"]) == 2, "files chosen at creation also appear in the task chat")
+    check(call("GET", f"/files/{c1['id']}", sam).status_code == 200, "viewer can download a file added at creation")
+    n_before = len(call("GET", "/tasks?scope=created", mgr).json())
+    r = call("POST", "/tasks", mgr, json={**base, "attachment_ids": [c1["id"]]})
+    check(r.status_code == 400 and len(call("GET", "/tasks?scope=created", mgr).json()) == n_before, "a bad file id creates no task at all")
+    i1, i2 = [i["id"] for i in ct["checklist"]]
+    tick = lambda tok, item, done: call("POST", f"/tasks/{ct['id']}/checklist/{item}", tok, json={"done": done})
+    r = tick(kas, i1, True)
+    it = r.json()["checklist"][0]
+    check(r.status_code == 200 and it["done"] and it["done_by"]["id"] == kas_id and it["done_at"], "assignee ticks an item")
+    check(live_sam.wait_for(lambda e: e["type"] == "task_updated" and e["task_id"] == ct["id"]) is not None, "ticks are live")
+    check(tick(sam, i2, True).json()["checklist_done"] == 2, "viewer ticks an item")
+    r = tick(sam, i1, False)
+    check(r.status_code == 200 and not r.json()["checklist"][0]["done"] and r.json()["checklist"][0]["done_by"] is None, "viewer unticks an assignee's item")
+    check(tick(nim, i1, True).status_code == 404, "someone not on the task can't tick")
+    check(tick(kas, "nope", True).status_code == 404, "unknown item → 404")
+    s = next(x for x in call("GET", "/tasks", kas).json() if x["id"] == ct["id"])
+    check((s["checklist_done"], s["checklist_total"]) == (1, 2), "task list shows checklist progress")
+    new = [{"id": i2, "text": "Test all alarms"}, {"text": "Hand over keys"}]
+    check(call("PATCH", f"/tasks/{ct['id']}", kas, json={"checklist": new}).status_code == 403, "assignee can't edit the checklist lines")
+    r = call("PATCH", f"/tasks/{ct['id']}", mgr, json={"checklist": new}).json()
+    check([(i["text"], i["done"]) for i in r["checklist"]] == [("Test all alarms", True), ("Hand over keys", False)],
+          "creator edits the checklist: rename keeps the tick, add, remove, reorder")
+    check(len(call("PATCH", f"/tasks/{ct['id']}", mgr, json={"title": "Prepare the handover"}).json()["checklist"]) == 2, "other edits leave the checklist alone")
+    check(call("POST", "/tasks", mgr, json={**base, "checklist": ["x"] * 101}).status_code == 400, "at most 100 items")
+
     print("Devices & deactivation")
     check(call("POST", "/devices", kas, json={"platform": "android", "token": "fcm-token-1"}).status_code == 200, "register phone")
     check(call("POST", "/devices", kas, json={"platform": "windows", "token": "x"}).status_code == 400, "bad platform rejected")

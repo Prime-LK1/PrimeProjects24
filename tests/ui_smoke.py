@@ -49,9 +49,14 @@ def activate(data_dir, email, pw):
     return call("POST", "/auth/change-password", t["access_token"], json={"current_password": otp(data_dir, email), "new_password": pw})["access_token"]
 
 
+def noise_png(w, h):
+    """A picture that doesn't compress, so it takes a while to load."""
+    return make_png(w, h, None)
+
+
 def make_png(w, h, rgb):
     import struct, zlib
-    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    raw = b"".join(b"\x00" + (bytes(rgb) * w if rgb else os.urandom(3 * w)) for _ in range(h))
     def chunk(t, d):
         return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
@@ -67,7 +72,7 @@ def seed(data_dir):
         ids[email] = call("POST", "/users", boss, json={"email": email, "full_name": name, "role": role})["user"]["id"]
     mgr = activate(data_dir, "mala@prime.lk", "MgrPass2026")
     kas = activate(data_dir, "kasun@prime.lk", "KasPass2026")
-    activate(data_dir, "nimal@prime.lk", "NimPass2026")
+    nim = activate(data_dir, "nimal@prime.lk", "NimPass2026")
     sam = activate(data_dir, "sam@prime.lk", "SamPass2026")
     requests.put(API + "/me/avatar", headers={"Authorization": f"Bearer {kas}"}, files={"file": ("kasun.png", make_png(120, 120, (58, 110, 165)))})
     now = int(time.time() * 1000)
@@ -90,9 +95,14 @@ def seed(data_dir):
     call("POST", f"/conversations/{main['id']}/messages", kas, json={"body": "Noted, thanks Mala."})
     dm = call("POST", "/conversations/direct", kas, json={"user_id": ids["mala@prime.lk"]})
     call("POST", f"/conversations/{dm['id']}/messages", kas, json={"body": "Hi Mala, the budget draft is almost ready."})
-    call("POST", "/conversations/group", sam, json={"name": "Site team", "member_ids": [ids["mala@prime.lk"], ids["kasun@prime.lk"]]})
+    team = call("POST", "/conversations/group", sam, json={"name": "Site team", "member_ids": [ids["mala@prime.lk"], ids["kasun@prime.lk"]]})
+    for i in range(14):   # a long chat with pictures near the end
+        pic = []
+        if i >= 8:
+            pic = [requests.post(API + "/files", headers={"Authorization": f"Bearer {kas}"}, files={"file": (f"site-{i}.png", noise_png(300, 400))}).json()["id"]]
+        call("POST", f"/conversations/{team['id']}/messages", kas, json={"body": "Newest message" if i == 13 else f"Site update {i}", "attachment_ids": pic})
     time.sleep(2.5)  # let the scheduler mark the inspection task overdue
-    return {"kasun_dm": dm["id"], "kas_token": kas, "boss_token": boss, "main": main["id"], "data_dir": data_dir}
+    return {"kasun_dm": dm["id"], "kas_token": kas, "boss_token": boss, "main": main["id"], "team": team["id"], "nim_token": nim, "data_dir": data_dir}
 
 
 def latest_code(data_dir, email):
@@ -228,9 +238,69 @@ def run_ui(page, shots, ctx_data):
             mb, dt = page.locator(".modal .mention-box:not(.hidden)").bounding_box(), page.locator(".modal label:has-text('Description') textarea").bounding_box()
             assert mb["y"] >= 0 and abs(mb["y"] - (dt["y"] + dt["height"])) < 20, (mb, dt)   # just below the description box
             page.keyboard.press("Enter")
+            # checklist: Enter adds the next line, Backspace on an empty line removes it, a pasted list becomes items
+            page.click(".modal .check-editor button:has-text('Add item')")
+            page.keyboard.type("Get the drawings")
+            page.keyboard.press("Enter")
+            page.keyboard.type("Price the steel")
+            page.keyboard.press("Enter")
+            assert page.locator(".modal .check-row").count() == 3
+            page.keyboard.press("Backspace")
+            assert page.locator(".modal .check-row").count() == 2
+            page.keyboard.press("Enter")
+            page.evaluate("""() => { const dt = new DataTransfer(); dt.setData('text', '- Sign the forms\\n2. Submit to client\\n');
+                document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })); }""")
+            vals = page.eval_on_selector_all(".modal .check-row input", "els => els.map(e => e.value)")
+            assert vals == ["Get the drawings", "Price the steel", "Sign the forms", "Submit to client"], vals
+            # files: picked with the button, and dropped on the form
+            page.set_input_files(".modal input[type=file]", files=[{"name": "tender-brief.pdf", "mimeType": "application/pdf", "buffer": b"%PDF-1.4 brief"}])
+            page.evaluate("""() => {
+                const dt = new DataTransfer(); dt.items.add(new File(['dropped'], 'site-plan.txt', { type: 'text/plain' }));
+                window.__dt = dt;
+                document.querySelector('.modal .drop-target').dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true }));
+            }""")
+            page.wait_for_selector(".modal .drop-target.dragging .drop-zone")
+            page.screenshot(path=f"{shots}/03c-new-task-drop.png")
+            page.evaluate("() => document.querySelector('.modal .drop-target').dispatchEvent(new DragEvent('drop', { dataTransfer: window.__dt, bubbles: true, cancelable: true }))")
+            page.wait_for_selector(".modal .pending-file.done:has-text('tender-brief.pdf')")
+            page.wait_for_selector(".modal .pending-file.done:has-text('site-plan.txt')")
             page.screenshot(path=f"{shots}/03-new-task.png")
             page.click(".modal button:has-text('Create task')")
             page.wait_for_selector(".task-head h1:text-is('Prepare tender documents')")
+            page.wait_for_selector(".task-files .file:has-text('tender-brief.pdf')")
+            page.wait_for_selector(".task-files .file:has-text('site-plan.txt')")
+            page.wait_for_selector(".task-chat .msg.mine .file:has-text('tender-brief.pdf')")
+            print("  ok  files attached while creating a task (button and drag & drop)")
+            # tick one; another person's tick arrives live; untick; list shows the count
+            assert page.locator(".checklist .check-item").count() == 4
+            page.click(".check-item:has-text('Get the drawings') input")
+            page.wait_for_selector(".check-item.done:has-text('Get the drawings') .by:has-text('Mala Perera')")
+            page.wait_for_selector(".list-item:has-text('Prepare tender documents') .check-count:has-text('1/4')")
+            tid = page.url.split("/")[-1]
+            items = call("GET", f"/tasks/{tid}", ctx_data["nim_token"])["checklist"]
+            assert [i["done"] for i in items] == [True, False, False, False], items
+            call("POST", f"/tasks/{tid}/checklist/{items[1]['id']}", ctx_data["nim_token"], json={"done": True})
+            page.wait_for_selector(".check-item.done:has-text('Price the steel') .by:has-text('Nimal Fernando')")
+            page.wait_for_selector(".section-title:has-text('Checklist (2/4)')")
+            page.wait_for_timeout(500)
+            page.screenshot(path=f"{shots}/03d-task-checklist.png")
+            page.click(".check-item:has-text('Price the steel') label .text")
+            page.wait_for_selector(".check-item:not(.done):has-text('Price the steel')")
+            page.wait_for_timeout(700)
+            assert page.locator(".check-item.done").count() == 1
+            # edit: rename keeps the tick, remove one, add one
+            page.click(".task-head button[title=More]")
+            page.click(".menu button:has-text('Edit task')")
+            page.fill(".modal .check-row >> nth=0 >> input", "Get the latest drawings")
+            page.click(".modal .check-row:nth-child(4) button[title='Remove item']")
+            page.click(".modal .check-editor button:has-text('Add item')")
+            page.keyboard.type("Email the client")
+            page.click(".modal button:has-text('Save')")
+            page.wait_for_selector(".check-item.done:has-text('Get the latest drawings')")
+            page.wait_for_selector(".check-item:has-text('Email the client')")
+            texts = page.locator(".check-item .text").all_inner_texts()
+            assert texts == ["Get the latest drawings", "Price the steel", "Sign the forms", "Email the client"], texts
+            print("  ok  checklist: create, paste a list, tick / untick, live ticks from others, edit, count in the list")
             page.wait_for_selector(".pre a.mention:text-is('@Nimal Fernando')")
             print("  ok  create task from the form")
             page.click(".people .person.profile-link:has-text('Nimal Fernando')")
@@ -480,6 +550,58 @@ def run_ui(page, shots, ctx_data):
             page.screenshot(path=f"{shots}/04b-message-info.png")
             page.keyboard.press("Escape")
             print("  ok  seen ticks update live; message info shows who saw it")
+
+            # picture download: one progress bar that grows, never a pile of them
+            cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": 1024 * 1024, "uploadThroughput": -1})
+            noisy = ".msg .img-file:has(img[alt='noisy.png'])"
+            call("POST", f"/conversations/{ctx_data['kasun_dm']}/messages", ctx_data["kas_token"], json={"body": "", "attachment_ids": [
+                requests.post(API + "/files", headers={"Authorization": f"Bearer {ctx_data['kas_token']}"}, files={"file": ("noisy.png", noise_png(1000, 800))}).json()["id"]]})
+            page.wait_for_selector(noisy)
+            page.wait_for_function("() => { const i = document.querySelector(\"img[alt='noisy.png']\"); return i.complete && i.naturalWidth > 0; }", timeout=20000)
+            page.click(f"{noisy} img")
+            seen = set()
+            for _ in range(12):
+                page.wait_for_timeout(100)
+                n = page.locator(f"{noisy} .dl").count()
+                assert n <= 1, f"{n} progress bars on one picture"
+                if n:
+                    seen.add(page.locator(f"{noisy} .dl-text").inner_text())
+            assert len(seen) >= 3, seen
+            page.locator(noisy).screenshot(path=f"{shots}/05k-picture-progress.png")
+            page.click(".toast.download button:has-text('Cancel')")
+            page.wait_for_selector(f"{noisy} .dl", state="detached")
+            print("  ok  picture download shows a single progress bar")
+
+            # opening a chat lands on the newest message even when its pictures load late
+            page.click(".nav a[data-route=tasks]")
+            page.click(".nav a[data-route=chats]")
+            page.click(".list-item:has-text('Site team')")
+            gap = "() => { const m = document.querySelector('.messages'); return m.scrollHeight - m.scrollTop - m.clientHeight; }"
+            page.wait_for_selector(".bubble:has-text('Newest message')")
+            page.wait_for_function("() => [...document.querySelectorAll('.messages img.thumb')].slice(-3).every(i => i.complete && i.naturalWidth > 0)", timeout=20000)
+            page.wait_for_timeout(300)
+            assert page.evaluate(gap) < 3, page.evaluate(gap)
+            page.screenshot(path=f"{shots}/05l-opened-at-bottom.png")
+            cdp.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1})
+            # …but reading older messages isn't interrupted by a new one
+            page.hover(".messages")
+            page.mouse.wheel(0, -900)
+            page.wait_for_timeout(300)
+            top = page.evaluate("() => document.querySelector('.messages').scrollTop")
+            call("POST", f"/conversations/{ctx_data['team']}/messages", ctx_data["kas_token"], json={"body": "One more while you read"})
+            page.wait_for_selector(".bubble:has-text('One more while you read')", state="attached")
+            page.wait_for_timeout(300)
+            now_top = page.evaluate("() => document.querySelector('.messages').scrollTop")
+            assert abs(now_top - top) < 3, (top, now_top)
+            page.mouse.wheel(0, 20000)
+            page.wait_for_timeout(200)
+            call("POST", f"/conversations/{ctx_data['team']}/messages", ctx_data["kas_token"], json={"body": "And the last one"})
+            page.wait_for_selector(".bubble:has-text('And the last one')")
+            page.wait_for_timeout(300)
+            assert page.evaluate(gap) < 3, page.evaluate(gap)
+            print("  ok  chats open at the newest message; scrolling up is respected; new messages follow at the end")
+            page.click(".list-item:has-text('Kasun Silva')")
+            page.wait_for_selector(".bubble:has-text('Sent you the draft just now.')")
 
             # dark theme
             page.click(".nav .me button")

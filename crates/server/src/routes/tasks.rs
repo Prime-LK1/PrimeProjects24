@@ -30,6 +30,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tasks/{id}/assignees", put(set_assignees))
         .route("/api/tasks/{id}/watchers", put(set_watchers))
         .route("/api/tasks/{id}/status", post(change_status))
+        .route("/api/tasks/{id}/checklist/{item_id}", post(tick_item))
         .route("/api/tasks/{id}/attachments", post(attach_files))
         .route(
             "/api/tasks/{id}/attachments/{attachment_id}",
@@ -192,6 +193,26 @@ async fn user_ref(db: &SqlitePool, id: &str) -> AppResult<UserRef> {
         .ok_or(AppError::NotFound("User"))
 }
 
+async fn checklist(db: &SqlitePool, task_id: &str) -> AppResult<Vec<ChecklistItem>> {
+    let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT c.id, c.text, c.done_at, c.done_by, u.full_name FROM task_checklist c
+           LEFT JOIN users u ON u.id = c.done_by WHERE c.task_id = ? ORDER BY c.position, c.rowid",
+    )
+    .bind(task_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, text, done_at, by, name)| ChecklistItem {
+            id,
+            text,
+            done: done_at.is_some(),
+            done_by: by.zip(name).map(|(id, full_name)| UserRef { id, full_name }),
+            done_at,
+        })
+        .collect())
+}
+
 async fn build_detail(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<TaskDetail> {
     let a = access(st, me, task_id).await?;
     let t = &a.task;
@@ -222,6 +243,7 @@ async fn build_detail(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<
         .into_iter()
         .map(|u| (u.id.clone(), u))
         .collect();
+    let checklist = checklist(&st.db, task_id).await?;
 
     Ok(TaskDetail {
         summary: TaskSummary {
@@ -236,6 +258,8 @@ async fn build_detail(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<
             completed_at: t.completed_at,
             assignees: user_refs(&st.db, &a.assignees).await?,
             watcher_count: a.watchers.len() as i64,
+            checklist_done: checklist.iter().filter(|c| c.done).count() as i64,
+            checklist_total: checklist.len() as i64,
         },
         description: t.description.clone(),
         watchers: user_refs(&st.db, &a.watchers).await?,
@@ -245,6 +269,7 @@ async fn build_detail(st: &AppState, me: &AuthUser, task_id: &str) -> AppResult<
         },
         overdue_reason: t.overdue_reason.clone(),
         conversation_id: t.conversation_id.clone(),
+        checklist,
         attachments: files::for_task(&st.db, task_id).await?,
         history: hist
             .into_iter()
@@ -280,6 +305,57 @@ fn clean_description(d: &str) -> AppResult<String> {
         ));
     }
     Ok(d.trim().to_string())
+}
+
+/// Trims checklist lines, drops blank ones and checks the limits.
+fn clean_checklist(items: Vec<ChecklistItemInput>) -> AppResult<Vec<ChecklistItemInput>> {
+    let items: Vec<ChecklistItemInput> = items
+        .into_iter()
+        .map(|i| ChecklistItemInput { id: i.id, text: i.text.trim().to_string() })
+        .filter(|i| !i.text.is_empty())
+        .collect();
+    if items.len() > MAX_CHECKLIST_ITEMS {
+        return Err(AppError::bad(format!("A checklist can have at most {MAX_CHECKLIST_ITEMS} items")));
+    }
+    if items.iter().any(|i| i.text.chars().count() > MAX_CHECKLIST_TEXT) {
+        return Err(AppError::bad(format!("Checklist items can be at most {MAX_CHECKLIST_TEXT} characters")));
+    }
+    Ok(items)
+}
+
+/// Makes the stored checklist match `items` (order included). Items with a known id keep
+/// their tick; items no longer listed are deleted.
+async fn save_checklist(conn: &mut SqliteConnection, task_id: &str, items: &[ChecklistItemInput]) -> AppResult<()> {
+    let keep: Vec<&String> = items.iter().filter_map(|i| i.id.as_ref()).collect();
+    sqlx::query("DELETE FROM task_checklist WHERE task_id = ? AND id NOT IN (SELECT value FROM json_each(?))")
+        .bind(task_id)
+        .bind(serde_json::to_string(&keep).map_err(anyhow::Error::from)?)
+        .execute(&mut *conn)
+        .await?;
+    for (pos, item) in items.iter().enumerate() {
+        if let Some(id) = &item.id {
+            let res = sqlx::query("UPDATE task_checklist SET text = ?, position = ? WHERE id = ? AND task_id = ?")
+                .bind(&item.text)
+                .bind(pos as i64)
+                .bind(id)
+                .bind(task_id)
+                .execute(&mut *conn)
+                .await?;
+            if res.rows_affected() > 0 {
+                continue;
+            }
+            // Someone else removed it meanwhile: add it back as a new item.
+        }
+        sqlx::query("INSERT INTO task_checklist (id, task_id, text, position, created_at) VALUES (?,?,?,?,?)")
+            .bind(db::new_id())
+            .bind(task_id)
+            .bind(&item.text)
+            .bind(pos as i64)
+            .bind(db::now_ms())
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Removes duplicates and checks every id is an active user.
@@ -466,6 +542,13 @@ async fn create_task(
         .filter(|w| !assignees.contains(w))
         .collect();
 
+    let items = clean_checklist(
+        req.checklist
+            .into_iter()
+            .map(|text| ChecklistItemInput { id: None, text })
+            .collect(),
+    )?;
+
     let task_id = db::new_id();
     let conv_id = db::new_id();
     let mut msgs: Vec<String> = Vec::new();
@@ -519,6 +602,10 @@ async fn create_task(
         )
         .await?,
     );
+    save_checklist(&mut tx, &task_id, &items).await?;
+    if !req.attachment_ids.is_empty() {
+        msgs.push(chat::insert_files_message(&mut tx, &me, &conv_id, &req.attachment_ids, &task_id).await?);
+    }
     tx.commit().await?;
     publish(&st, &task_id, &msgs).await?;
 
@@ -637,6 +724,15 @@ async fn summaries(db: &SqlitePool, rows: Vec<TaskRow>) -> AppResult<Vec<TaskSum
     .await?
     .into_iter()
     .collect();
+    let checks: HashMap<String, (i64, i64)> = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT task_id, COUNT(done_at), COUNT(*) FROM task_checklist WHERE task_id IN (SELECT value FROM json_each(?)) GROUP BY task_id",
+    )
+    .bind(&ids_json)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .map(|(id, done, total)| (id, (done, total)))
+    .collect();
     let creator_ids: Vec<String> = rows
         .iter()
         .map(|r| r.created_by.clone())
@@ -660,6 +756,8 @@ async fn summaries(db: &SqlitePool, rows: Vec<TaskRow>) -> AppResult<Vec<TaskSum
             }),
             assignees: assignees.remove(&t.id).unwrap_or_default(),
             watcher_count: watcher_counts.get(&t.id).copied().unwrap_or(0),
+            checklist_done: checks.get(&t.id).map_or(0, |c| c.0),
+            checklist_total: checks.get(&t.id).map_or(0, |c| c.1),
             title: t.title,
             deadline: t.deadline,
             created_at: t.created_at,
@@ -711,12 +809,16 @@ async fn update_task(
     if deadline_changed && deadline <= now && t.status() != TaskStatus::Completed {
         return Err(AppError::bad("New deadline must be in the future"));
     }
+    let items = req.checklist.map(clean_checklist).transpose()?;
 
     let mut msgs: Vec<String> = Vec::new();
     let mut tx = st.db.begin().await?;
     sqlx::query("UPDATE tasks SET title = ?, description = ?, priority = ?, deadline = ?, updated_at = ? WHERE id = ?")
         .bind(&title).bind(&description).bind(&priority).bind(deadline).bind(now).bind(&id)
         .execute(&mut *tx).await?;
+    if let Some(items) = &items {
+        save_checklist(&mut tx, &id, items).await?;
+    }
     if title != t.title {
         sqlx::query("UPDATE conversations SET name = ? WHERE id = ?")
             .bind(&title)
@@ -1116,6 +1218,37 @@ async fn delete_task(
     )
     .await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------- checklist
+
+/// Ticks or unticks a checklist item. Everyone on the task may: assignees, viewers,
+/// the creator and administrators.
+async fn tick_item(
+    State(st): State<AppState>,
+    CurrentUser(me): CurrentUser,
+    Path((id, item_id)): Path<(String, String)>,
+    Json(req): Json<TickRequest>,
+) -> AppResult<Json<TaskDetail>> {
+    access(&st, &me, &id).await?; // 404 unless they can see the task
+    // Ticking an item that is already ticked keeps the first person's name on it.
+    let res = sqlx::query(
+        "UPDATE task_checklist SET done_by = CASE WHEN ?1 THEN COALESCE(done_by, ?2) END,
+                done_at = CASE WHEN ?1 THEN COALESCE(done_at, ?3) END
+          WHERE id = ?4 AND task_id = ?5",
+    )
+    .bind(req.done)
+    .bind(&me.id)
+    .bind(db::now_ms())
+    .bind(&item_id)
+    .bind(&id)
+    .execute(&st.db)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound("Checklist item"));
+    }
+    publish(&st, &id, &[]).await?;
+    Ok(Json(build_detail(&st, &me, &id).await?))
 }
 
 // ---------------------------------------------------------------- attachments

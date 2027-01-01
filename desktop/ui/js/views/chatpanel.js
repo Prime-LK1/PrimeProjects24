@@ -1,7 +1,7 @@
 // One conversation on screen: messages, files, typing, read receipts, composer.
 // Used by the Chats page and inside each task.
 
-import { session, get, post, patch, put, del, upload, fileUrl, bus } from "../api.js";
+import { session, get, post, patch, put, del, fileUrl, bus } from "../api.js";
 import { h, clear, icon, avatar, avatarLink, userLink, contextMenu, fmtLastSeen, fmtTime, fmtDay, fmtSize, fmtRelative, fmtDateTime, toast, toastError, modal, confirmBox, debounce, richText } from "../ui.js";
 import { attachMentions, plainMentions } from "./mentions.js";
 import { forwardDialog } from "./forward.js";
@@ -9,14 +9,28 @@ import { sendLive } from "../live.js";
 import { download, windowFocused, paintDownload, isDownloading } from "../desktop.js";
 import { state, isMe, can, loadConvs, activeUsers, updateBadges } from "../app.js";
 import { userPicker } from "./picker.js";
+import { uploadTray, fileDrop } from "./uploads.js";
 
 const PAGE = 50;
+const thumbSize = new Map();   // picture id → its size on screen
 
 /** Returns { el, destroy }. opts.header=false hides the header (task page has its own). */
 export function chatPanel(convId, opts = {}) {
   const messagesEl = h("div.messages");
   messagesEl.addEventListener("click", () => closeReactBar());
   messagesEl.addEventListener("keydown", (e) => { if (e.key === "Escape") closeReactBar(); });
+  // Stay at the newest message while pictures load or the window changes size,
+  // until the user scrolls up; scrolling back down switches it on again.
+  let stick = true, lastTop = 0;
+  const toBottom = () => { messagesEl.scrollTop = messagesEl.scrollHeight; };
+  messagesEl.addEventListener("scroll", () => {
+    if (nearBottom()) stick = true;
+    else if (messagesEl.scrollTop < lastTop - 2) stick = false;
+    lastTop = messagesEl.scrollTop;
+  });
+  messagesEl.addEventListener("load", () => { if (stick) toBottom(); }, true);   // pictures ("load" doesn't bubble)
+  const resized = new ResizeObserver(() => { if (stick) toBottom(); });
+  resized.observe(messagesEl);
   const typingEl = h("div.typing");
   const headEl = h("div.chat-head");
   const el = h("div.chat", opts.header === false ? null : headEl, messagesEl, typingEl);
@@ -30,13 +44,12 @@ export function chatPanel(convId, opts = {}) {
   state.openConversation = convId;
 
   // ---------- composer ----------
-  const pending = [];  // {file, att, progress, el}
-  const pendingEl = h("div.pending-files");
+  const tray = uploadTray();
   const text = h("textarea.textarea", { placeholder: "Write a message…", title: "Enter to send · Shift+Enter for a new line", rows: 1 });
   const fileInput = h("input", { type: "file", multiple: true, style: { display: "none" } });
   const sendBtn = h("button.btn.primary.icon", { title: "Send" }, icon("send"));
   const replyEl = h("div.reply-banner.hidden");
-  const composer = h("div.composer", pendingEl, replyEl,
+  const composer = h("div.composer", tray.el, replyEl,
     h("div.row", { style: { alignItems: "flex-end" } },
       h("button.btn.icon", { title: "Attach files (max 100 MB each)", onclick: () => fileInput.click() }, icon("clip")),
       text, sendBtn, fileInput));
@@ -95,65 +108,18 @@ export function chatPanel(convId, opts = {}) {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   });
   sendBtn.onclick = send;
-  fileInput.onchange = () => { addFiles([...fileInput.files]); fileInput.value = ""; };
+  fileInput.onchange = () => { tray.add([...fileInput.files]); fileInput.value = ""; };
   // drag files from Explorer / Finder / the desktop onto the chat to attach them
-  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
-  let dragDepth = 0;
-  el.append(h("div.drop-zone", icon("upload", 34), h("div", "Drop files to attach"), h("div.small", "They upload now; press Send when you're ready")));
-  el.addEventListener("dragenter", (e) => { if (!hasFiles(e)) return; e.preventDefault(); dragDepth++; el.classList.add("dragging"); });
-  el.addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
-  el.addEventListener("dragleave", () => { if (dragDepth && --dragDepth === 0) el.classList.remove("dragging"); });
-  el.addEventListener("drop", (e) => {
-    dragDepth = 0;
-    el.classList.remove("dragging");
-    if (!hasFiles(e)) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const files = [...e.dataTransfer.files].filter((f) => f.size > 0 || f.type);   // folders come through as empty, typeless entries
-    if (files.length < e.dataTransfer.files.length) toast("Folders can't be attached — drop the files inside instead", "error");
-    if (files.length) { addFiles(files); text.focus(); }
-  });
+  fileDrop(el, "They upload now; press Send when you're ready", (files) => { tray.add(files); text.focus(); });
   text.addEventListener("paste", (e) => {
     const files = [...(e.clipboardData?.files || [])];
-    if (files.length) { e.preventDefault(); addFiles(files); }
+    if (files.length) { e.preventDefault(); tray.add(files); }
   });
-
-  function addFiles(files) {
-    for (const file of files) {
-      const bar = h("div");
-      const status = h("span.up-status", "Uploading 0%");
-      const progress = h("div.progress", bar);
-      const p = { file, att: null, failed: false };
-      p.el = h("div.pending-file",
-        h("div.row", h("span.grow.ellipsis", { title: file.name }, file.name), h("button.btn.ghost.sm.icon", { title: "Remove", onclick: () => { pending.splice(pending.indexOf(p), 1); p.el.remove(); } }, "✕")),
-        h("div.small.up-meta", h("span.muted", fmtSize(file.size)), " · ", status), progress);
-      pending.push(p);
-      pendingEl.append(p.el);
-      upload(file, (f) => {
-        bar.style.width = Math.round(f * 100) + "%";
-        status.textContent = f < 1 ? `Uploading ${Math.round(f * 100)}%` : "Finishing…";
-      })
-        .then((att) => {
-          p.att = att;
-          p.el.classList.add("done");
-          status.textContent = "✓ Uploaded"; status.title = "Ready to send";
-          progress.remove();
-        })
-        .catch((e) => {
-          p.failed = true;
-          p.el.classList.add("failed");
-          status.textContent = "Failed — " + (e.message || "upload error");
-          status.title = e.message || "";
-          progress.remove();
-          toastError(e);
-        });
-    }
-  }
 
   async function send() {
     const body = mentions.encode().trim();
-    if (pending.some((p) => !p.att && !p.failed)) return toastError("Please wait for the uploads to finish");
-    const ids = pending.filter((p) => p.att).map((p) => p.att.id);
+    if (tray.busy()) return toastError("Please wait for the uploads to finish");
+    const ids = tray.ids();
     if (!body && !ids.length) return;
     sendBtn.disabled = true;
     try {
@@ -161,8 +127,7 @@ export function chatPanel(convId, opts = {}) {
       mentions.setText("");
       cancelReply();
       text.style.height = "38px";
-      pending.length = 0;
-      clear(pendingEl);
+      tray.reset();
       addMessage(m);
     } catch (e) {
       toastError(e);
@@ -180,7 +145,16 @@ export function chatPanel(convId, opts = {}) {
       ? h("div.warn", "Expired — deleted from server")
       : a.expires_at ? h("div.warn", `Auto-deletes ${fmtRelative(a.expires_at)}`) : null;
     if (isImage) {
-      return h("div.img-file", { "data-att": a.id }, h("img.thumb", { src: fileUrl(a.id), alt: a.file_name, loading: "lazy", title: "Click to download", onclick: () => download(a) }), expiry);
+      const img = h("img.thumb", { src: fileUrl(a.id), alt: a.file_name, loading: "lazy", title: "Click to download", onclick: () => download(a) });
+      // once a picture's size is known, redraws reserve its space at once, so the chat doesn't jump
+      const size = thumbSize.get(a.id);
+      if (size) Object.assign(img.style, size);
+      else img.addEventListener("load", () => {
+        const scale = Math.min(1, 280 / img.naturalWidth, 220 / img.naturalHeight);
+        thumbSize.set(a.id, { width: Math.round(img.naturalWidth * scale) + "px", aspectRatio: `${img.naturalWidth} / ${img.naturalHeight}` });
+      });
+      if (isDownloading(a.id)) queueMicrotask(() => paintDownload(a.id));
+      return h("div.img-file", { "data-att": a.id }, img, expiry);
     }
     const card = h("div.file", { class: a.expired ? "expired" : "", "data-att": a.id },
       h("div.ico", ext),
@@ -309,7 +283,8 @@ export function chatPanel(convId, opts = {}) {
     });
   }
 
-  function renderAll(keepScroll) {
+  /** keepScroll: redraw without moving. addedAbove: older messages went in at the top, so shift by their height. */
+  function renderAll(keepScroll, addedAbove = false) {
     const oldHeight = messagesEl.scrollHeight, oldTop = messagesEl.scrollTop;
     nodes.clear();
     const frag = [];
@@ -325,7 +300,9 @@ export function chatPanel(convId, opts = {}) {
     }
     frag.push(seenNode());
     clear(messagesEl, frag);
-    messagesEl.scrollTop = keepScroll ? oldTop + (messagesEl.scrollHeight - oldHeight) : messagesEl.scrollHeight;
+    if (!keepScroll) stick = true;
+    if (stick) toBottom();
+    else messagesEl.scrollTop = addedAbove ? oldTop + (messagesEl.scrollHeight - oldHeight) : oldTop;
   }
 
   // ---------- read receipts ----------
@@ -388,10 +365,8 @@ export function chatPanel(convId, opts = {}) {
 
   function addMessage(m) {
     if (messages.some((x) => x.id === m.id)) return;
-    const stick = nearBottom() || isMe(m.sender?.id);
     messages.push(m);
-    renderAll(!stick);
-    if (stick) messagesEl.scrollTop = messagesEl.scrollHeight;
+    renderAll(!isMe(m.sender?.id));   // my own message always scrolls down; others only if already at the end
   }
 
   let allLoaded = false;
@@ -399,7 +374,8 @@ export function chatPanel(convId, opts = {}) {
     const older = await get(`/conversations/${convId}/messages?limit=${PAGE}&before=${messages[0].created_at}`);
     if (older.length < PAGE) allLoaded = true;
     messages = older.concat(messages);
-    renderAll(true);
+    stick = false;
+    renderAll(true, true);
   }
 
   async function editMessage(m) {
@@ -543,6 +519,7 @@ export function chatPanel(convId, opts = {}) {
     destroy() {
       destroyed = true;
       clearInterval(headTimer);
+      resized.disconnect();
       listeners.forEach(([t, f]) => bus.removeEventListener(t, f));
       window.removeEventListener("focus", onFocus);
       if (state.openConversation === convId) state.openConversation = null;

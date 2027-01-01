@@ -1,4 +1,5 @@
 // New task / edit task.
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -7,6 +8,8 @@ import '../api.dart';
 import '../app_state.dart';
 import '../models.dart';
 import '../util.dart';
+import '../widgets/checklist.dart';
+import '../widgets/file_widgets.dart';
 import '../widgets/user_picker.dart';
 
 class TaskFormScreen extends StatefulWidget {
@@ -23,6 +26,8 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
   late String priority = widget.task?.priority ?? 'normal';
   late DateTime deadline;
   List<String> assignees = [], watchers = [];
+  late final checklist = ChecklistController(widget.task?.checklist ?? []);
+  final uploads = <UploadItem>[]; // new task only; the task page has its own "Attach files"
   bool busy = false;
 
   @override
@@ -33,6 +38,39 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
     } else {
       final t = DateTime.now().add(const Duration(days: 1));
       deadline = DateTime(t.year, t.month, t.day, 17);
+    }
+  }
+
+  @override
+  void dispose() {
+    checklist.dispose();
+    title.dispose();
+    desc.dispose();
+    super.dispose();
+  }
+
+  Future<void> _attach() async {
+    for (final f in await chooseFiles(context)) {
+      final u = UploadItem(f);
+      if (!mounted) return;
+      setState(() => uploads.add(u));
+      api
+          .upload(
+            f.name,
+            f.length,
+            f.open,
+            onProgress: (p) {
+              if (mounted) setState(() => u.progress = p);
+            },
+          )
+          .then((a) {
+            if (mounted) setState(() => u.done = a);
+          })
+          .catchError((Object e) {
+            if (!mounted) return;
+            setState(() => u.failed = true);
+            toastError(context, e);
+          });
     }
   }
 
@@ -52,6 +90,12 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
   Future<void> _save() async {
     final ms = deadline.millisecondsSinceEpoch;
     if (title.text.trim().isEmpty) return toast(context, 'Please enter a title', error: true);
+    if (uploads.any((u) => u.done == null && !u.failed)) return toast(context, 'Please wait for the uploads to finish', error: true);
+    final failed = uploads.where((u) => u.failed).firstOrNull;
+    if (failed != null) {
+      return toast(context, '"${failed.file.name}" didn\'t upload. Remove it, or attach it again.', error: true);
+    }
+    final items = checklist.value;
     setState(() => busy = true);
     final result = await guard(context, () async {
       if (widget.task == null) {
@@ -65,6 +109,8 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
             'deadline': ms,
             'assignee_ids': assignees,
             'watcher_ids': watchers,
+            'checklist': [for (final (_, text) in items) text],
+            'attachment_ids': [for (final u in uploads) u.done!.id],
           }),
         );
       }
@@ -74,6 +120,10 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
         if (descMentions.encode(desc.text) != t.description) 'description': descMentions.encode(desc.text),
         if (priority != t.priority) 'priority': priority,
         if (ms != t.deadline) 'deadline': ms,
+        if (!listEquals(items, [for (final i in t.checklist) (i.id, i.text)]))
+          'checklist': [
+            for (final (id, text) in items) {'id': id, 'text': text},
+          ],
       };
       return changes.isEmpty ? t : TaskDetail.fromJson(await api.patch('/tasks/${t.id}', changes));
     });
@@ -153,6 +203,25 @@ class _TaskFormScreenState extends State<TaskFormScreen> {
               onChanged: (v) => setState(() => watchers = v),
               help: 'Optional — people who can follow the task, chat and get status updates',
             ),
+          ],
+          const SizedBox(height: 16),
+          const SectionTitle('Checklist'),
+          Text('Optional — everyone on the task can tick items off', style: TextStyle(fontSize: 12.5, color: muted(context))),
+          const SizedBox(height: 8),
+          ChecklistEditor(checklist),
+          if (isNew) ...[
+            const SizedBox(height: 12),
+            const SectionTitle('Files'),
+            if (uploads.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [for (final u in uploads) UploadChip(u, onRemove: () => setState(() => uploads.remove(u)))],
+                ),
+              ),
+            TextButton.icon(onPressed: _attach, icon: const Icon(Icons.attach_file, size: 18), label: const Text('Attach files')),
           ],
           const SizedBox(height: 24),
           FilledButton(

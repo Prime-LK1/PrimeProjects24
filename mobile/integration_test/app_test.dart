@@ -12,6 +12,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:prime_mobile/api.dart';
 import 'package:prime_mobile/app_state.dart';
 import 'package:prime_mobile/util.dart' show PersonChip;
+import 'package:prime_mobile/widgets/file_widgets.dart' show LocalFile, chooseFilesForTest;
 import 'package:prime_mobile/main.dart';
 import 'package:provider/provider.dart';
 
@@ -148,13 +149,68 @@ void main() {
     await tapText(tester, 'Nimal Fernando');
     await tester.tap(find.textContaining('Done (1)'));
     await settle(tester);
-    await shot('m06-new-task');
-    await tester.tap(find.widgetWithText(FilledButton, 'Create task'));
-    await waitFor(tester, find.text('Order safety helmets'));
-    await settle(tester, 1200);
-    await back(tester);
+    // Kasun follows as a viewer
+    await tester.tap(find.text('Choose').last);
     await settle(tester);
-    debugPrint('ok  create task with assignee');
+    await tapText(tester, 'Kasun Silva');
+    await tester.tap(find.textContaining('Done (1)'));
+    await settle(tester);
+    // checklist: "Add item" twice; a pasted list becomes items
+    final form = find.byType(Scrollable).hitTestable().first;
+    await tester.scrollUntilVisible(find.text('Attach files'), 120, scrollable: form);
+    await settle(tester);
+    await tester.tap(find.text('Add item'));
+    await settle(tester);
+    Finder line(int i) => find.widgetWithText(TextField, 'Checklist item').at(i);
+    await tester.enterText(line(0), 'Count the team');
+    await tester.testTextInput.receiveAction(TextInputAction.next); // Enter adds the next line
+    await settle(tester);
+    expect(find.widgetWithText(TextField, 'Checklist item'), findsNWidgets(2));
+    await tester.enterText(line(1), '- Get two quotes\n- Place the order');
+    await settle(tester);
+    expect(find.widgetWithText(TextField, 'Checklist item'), findsNWidgets(3));
+    // a file
+    chooseFilesForTest = () async => [
+      LocalFile('helmet-spec.txt', 5, () => Stream.value([104, 101, 108, 108, 111])),
+    ];
+    await tester.ensureVisible(find.text('Attach files'));
+    await settle(tester);
+    await tester.tap(find.text('Attach files'));
+    await waitFor(tester, find.textContaining('✓ Uploaded', findRichText: true));
+    await settle(tester);
+    await shot('m06-new-task');
+    await tester.scrollUntilVisible(find.widgetWithText(FilledButton, 'Create task'), 120, scrollable: form);
+    await settle(tester);
+    await tester.tap(find.widgetWithText(FilledButton, 'Create task'));
+    await waitFor(tester, find.text('CHECKLIST (0/3)'));
+    await settle(tester, 1200);
+    debugPrint('ok  create task with assignee, viewer, checklist and file');
+
+    // tick one; the viewer (Kasun) ticks another → appears live; untick mine
+    await tester.ensureVisible(find.byKey(const Key('check-Place the order')));
+    await settle(tester);
+    await tester.tap(find.byKey(const Key('check-Count the team')));
+    await waitFor(tester, find.text('CHECKLIST (1/3)'));
+    await waitFor(tester, find.textContaining('Mala Perera · '));
+    final kas = Options(headers: {'Authorization': 'Bearer $kasToken'});
+    final list = (await dio.get('/tasks', options: kas)).data as List;
+    final task = (await dio.get('/tasks/${list.firstWhere((t) => t['title'] == 'Order safety helmets')['id']}', options: kas)).data;
+    expect([for (final i in task['checklist']) i['done']], [true, false, false]);
+    expect(task['attachments'][0]['file_name'], 'helmet-spec.txt');
+    await dio.post('/tasks/${task['id']}/checklist/${task['checklist'][1]['id']}', data: {'done': true}, options: kas);
+    await waitFor(tester, find.text('CHECKLIST (2/3)'));
+    await waitFor(tester, find.textContaining('Kasun Silva · '));
+    await settle(tester);
+    await shot('m06b-checklist');
+    await tester.tap(find.byKey(const Key('check-Count the team')));
+    await waitFor(tester, find.text('CHECKLIST (1/3)'));
+    await settle(tester, 1000);
+    expect(find.text('CHECKLIST (1/3)'), findsOneWidget);
+    await tester.scrollUntilVisible(find.text('helmet-spec.txt'), 120, scrollable: find.byType(Scrollable).hitTestable().first);
+    await back(tester);
+    await waitFor(tester, find.text('1/3'));
+    await shot('m06c-list-count');
+    debugPrint('ok  checklist: tick, live tick from a viewer, untick, count in the list');
 
     // ---------- a newer app build is published → update banner, "Later" hides it ----------
     expect(find.textContaining('is available'), findsNothing);

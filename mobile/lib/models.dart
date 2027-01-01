@@ -65,6 +65,7 @@ class TaskSummary {
   final UserRef createdBy;
   final List<UserRef> assignees;
   final int watcherCount;
+  final int checklistDone, checklistTotal;
   TaskSummary.fromJson(Json j)
     : id = j['id'],
       title = j['title'],
@@ -76,7 +77,23 @@ class TaskSummary {
       completedAt = _io(j['completed_at']),
       createdBy = UserRef.fromJson(j['created_by']),
       assignees = (j['assignees'] as List? ?? []).map((e) => UserRef.fromJson(e)).toList(),
-      watcherCount = _i(j['watcher_count']);
+      watcherCount = _i(j['watcher_count']),
+      checklistDone = _i(j['checklist_done'] ?? 0),
+      checklistTotal = _i(j['checklist_total'] ?? 0);
+}
+
+class ChecklistItem {
+  final String id, text;
+  final bool done;
+  final UserRef? doneBy;
+  final int? doneAt;
+  const ChecklistItem(this.id, this.text, {this.done = false, this.doneBy, this.doneAt});
+  ChecklistItem.fromJson(Json j)
+    : id = j['id'],
+      text = j['text'],
+      done = j['done'] ?? false,
+      doneBy = j['done_by'] == null ? null : UserRef.fromJson(j['done_by']),
+      doneAt = _io(j['done_at']);
 }
 
 class StatusChange {
@@ -98,6 +115,7 @@ class TaskDetail extends TaskSummary {
   final List<UserRef> watchers;
   final UserRef? completedBy;
   final String? overdueReason;
+  final List<ChecklistItem> checklist;
   final List<Attachment> attachments;
   final List<StatusChange> history;
   final bool canEdit, canChangeStatus, canDelete;
@@ -107,6 +125,7 @@ class TaskDetail extends TaskSummary {
       watchers = (j['watchers'] as List? ?? []).map((e) => UserRef.fromJson(e)).toList(),
       completedBy = j['completed_by'] == null ? null : UserRef.fromJson(j['completed_by']),
       overdueReason = j['overdue_reason'],
+      checklist = (j['checklist'] as List? ?? []).map((e) => ChecklistItem.fromJson(e)).toList(),
       attachments = (j['attachments'] as List? ?? []).map((e) => Attachment.fromJson(e)).toList(),
       history = (j['history'] as List? ?? []).map((e) => StatusChange.fromJson(e)).toList(),
       canEdit = j['can_edit'] ?? false,

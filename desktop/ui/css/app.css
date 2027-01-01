@@ -110,8 +110,8 @@ a.ext-link:hover { opacity: .8; }
   border: 1px solid var(--border); background: var(--surface);
 }
 .textarea { height: auto; min-height: 80px; padding: 8px 10px; resize: vertical; line-height: 1.45; }
-label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--text-muted); font-weight: 500; }
-label.field > * { color: var(--text); font-weight: 400; font-size: 14px; }
+label.field, div.field { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--text-muted); font-weight: 500; }
+label.field > *, div.field > * { color: var(--text); font-weight: 400; font-size: 14px; }
 .check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .check input { accent-color: var(--brand); width: 16px; height: 16px; }
 
@@ -461,4 +461,28 @@ span.profile-link:not(.person):not(.avatar):hover { text-decoration: underline; 
   border: 2px dashed var(--brand); border-radius: 12px; background: color-mix(in srgb, var(--surface) 88%, transparent);
   color: var(--brand); font-weight: 600; font-size: 16px; pointer-events: none; }
 .drop-zone .small { color: var(--text-muted); font-weight: 400; }
-.chat.dragging .drop-zone { display: flex; }
+.drop-target { position: relative; }
+.drop-target.dragging > .drop-zone { display: flex; }
+
+/* ---------- task checklist ---------- */
+div.field > span:first-child { color: var(--text-muted); font-weight: 500; font-size: 12.5px; }
+div.field > .small.muted { font-size: 12px; color: var(--text-muted); }
+.modal .drop-zone { inset: -6px; }
+.check-editor { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.check-rows { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+.check-rows:empty { display: none; }
+.check-row { display: flex; align-items: center; gap: 8px; }
+.check-row .box { width: 15px; height: 15px; flex: none; border: 1.5px solid var(--text-muted); border-radius: 4px; opacity: .6; }
+.check-row .input { flex: 1; }
+.checklist { display: flex; flex-direction: column; gap: 2px; }
+.checklist .progress { margin-bottom: 6px; }
+.checklist .progress.full > div { background: var(--st-completed); }
+.check-item { padding: 5px 6px; margin: 0 -6px; border-radius: 6px; }
+.check-item:hover { background: var(--surface-3); }
+.check-item label { display: flex; gap: 9px; align-items: flex-start; cursor: pointer; }
+.check-item input { width: 16px; height: 16px; margin: 2px 0 0; flex: none; accent-color: var(--brand); cursor: pointer; }
+.check-item .text { overflow-wrap: anywhere; }
+.check-item.done .text { text-decoration: line-through; color: var(--text-muted); }
+.check-item .by { margin-left: 25px; font-size: 11.5px; color: var(--text-muted); }
+.check-count { display: inline-flex; align-items: center; gap: 3px; }
+.check-count.full { color: var(--st-completed); font-weight: 600; }

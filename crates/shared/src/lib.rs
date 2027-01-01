@@ -285,6 +285,37 @@ pub struct TaskSummary {
     pub completed_at: Option<i64>,
     pub assignees: Vec<UserRef>,
     pub watcher_count: i64,
+    /// Checklist progress: ticked items / all items (0 / 0 = no checklist).
+    #[serde(default)]
+    pub checklist_done: i64,
+    #[serde(default)]
+    pub checklist_total: i64,
+}
+
+pub const MAX_CHECKLIST_ITEMS: usize = 100;
+pub const MAX_CHECKLIST_TEXT: usize = 500;
+
+/// One line of a task's checklist.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChecklistItem {
+    pub id: String,
+    pub text: String,
+    pub done: bool,
+    /// Who ticked it, and when (`None` while it isn't ticked).
+    pub done_by: Option<UserRef>,
+    pub done_at: Option<i64>,
+}
+
+/// Checklist line sent when editing a task: with `id` = keep/rename that item, without = new item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChecklistItemInput {
+    pub id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TickRequest {
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +338,8 @@ pub struct TaskDetail {
     pub completed_by: Option<UserRef>,
     pub overdue_reason: Option<String>,
     pub conversation_id: String,
+    #[serde(default)]
+    pub checklist: Vec<ChecklistItem>,
     /// Files attached to the task (they also appear in the task chat).
     pub attachments: Vec<AttachmentDto>,
     pub history: Vec<StatusChange>,
@@ -327,6 +360,12 @@ pub struct CreateTaskRequest {
     pub assignee_ids: Vec<String>,
     #[serde(default)]
     pub watcher_ids: Vec<String>,
+    /// Checklist lines in order; blank lines are skipped.
+    #[serde(default)]
+    pub checklist: Vec<String>,
+    /// Files uploaded with `POST /api/files` to attach right away.
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -335,6 +374,8 @@ pub struct UpdateTaskRequest {
     pub description: Option<String>,
     pub priority: Option<Priority>,
     pub deadline: Option<i64>,
+    /// The whole checklist in its new order. Items left out are removed; left out entirely = unchanged.
+    pub checklist: Option<Vec<ChecklistItemInput>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

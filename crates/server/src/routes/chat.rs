@@ -376,6 +376,20 @@ async fn insert_message_reply(
     Ok(id)
 }
 
+/// Posts uploaded files as a message from `me`, inside the caller's transaction
+/// (files chosen while creating a task). Returns the message id.
+pub async fn insert_files_message(
+    conn: &mut SqliteConnection,
+    me: &AuthUser,
+    conv_id: &str,
+    attachment_ids: &[String],
+    task_id: &str,
+) -> AppResult<String> {
+    let id = insert_message(conn, conv_id, Some(&me.id), "file", "").await?;
+    files::claim(conn, me, attachment_ids, &id, Some(task_id)).await?;
+    Ok(id)
+}
+
 /// Creates a message from `me` with optional attachments (used by chats and task attachments).
 pub async fn create_user_message(
     st: &AppState,

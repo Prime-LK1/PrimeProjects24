@@ -21,8 +21,13 @@ class LocalFile {
   LocalFile(this.name, this.length, this.open);
 }
 
+/// Tests set this to stand in for the phone's own file picker.
+@visibleForTesting
+Future<List<LocalFile>> Function()? chooseFilesForTest;
+
 /// Asks: Files / Photo from gallery / Take a photo. Returns the chosen files.
 Future<List<LocalFile>> chooseFiles(BuildContext context) async {
+  if (chooseFilesForTest != null) return chooseFilesForTest!();
   final mobile = Platform.isAndroid || Platform.isIOS;
   final choice = await showModalBottomSheet<String>(
     context: context,

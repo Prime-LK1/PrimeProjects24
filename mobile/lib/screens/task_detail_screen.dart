@@ -13,6 +13,7 @@ import '../models.dart';
 import '../theme.dart';
 import '../util.dart';
 import '../widgets/mentions.dart' show ProfileTap;
+import '../widgets/checklist.dart';
 import '../widgets/file_widgets.dart';
 import '../widgets/user_picker.dart';
 import 'chat_view.dart';
@@ -188,6 +189,27 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> with SingleTickerPr
     if (mounted) toast(context, ids.length == 1 ? 'File attached' : '${ids.length} files attached');
   }
 
+  /// Ticks / unticks a checklist item: shown at once, then saved.
+  Future<void> _tick(ChecklistItem item, bool done) async {
+    final task = t!;
+    final me = context.read<AppState>().user;
+    final i = task.checklist.indexWhere((x) => x.id == item.id);
+    if (i < 0) return;
+    setState(
+      () => task.checklist[i] = ChecklistItem(
+        item.id,
+        item.text,
+        done: done,
+        doneBy: done ? me?.ref : null,
+        doneAt: done ? DateTime.now().millisecondsSinceEpoch : null,
+      ),
+    );
+    await guard(context, () => api.post('/tasks/${task.id}/checklist/${item.id}', {'done': done}));
+    // the server's version, once the tapping stops
+    _debounce?.cancel();
+    if (mounted) _debounce = Timer(const Duration(milliseconds: 250), _load);
+  }
+
   Future<void> _removeFile(Attachment a) async {
     if (!await confirm(context, 'Remove file?', '"${a.fileName}" will be deleted from the server.', ok: 'Remove', danger: true)) return;
     if (!mounted) return;
@@ -316,6 +338,11 @@ class _TaskDetailScreenState extends State<TaskDetailScreen> with SingleTickerPr
           const SizedBox(height: 16),
           const SectionTitle('Description'),
           LinkText(t.description, selectable: true, linkColor: Theme.of(context).colorScheme.primary),
+        ],
+        if (t.checklist.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          SectionTitle('Checklist (${t.checklist.where((i) => i.done).length}/${t.checklist.length})'),
+          ChecklistView(t.checklist, onTick: _tick),
         ],
         const SizedBox(height: 16),
         SectionTitle('Assignees', trailing: t.canEdit ? _linkButton('Change', () => _people(true)) : null),
